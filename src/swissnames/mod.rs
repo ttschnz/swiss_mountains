@@ -80,7 +80,7 @@ enum ObjectType {
 impl ObjectType {
     pub fn is_peak(&self) -> bool {
         match self {
-            Self::AlpinerGipfel | Self::Hauptgipfel /*| Self::Gipfel*/ => true,
+            Self::AlpinerGipfel | Self::Hauptgipfel | Self::Gipfel => true,
             _ => false,
         }
     }
@@ -150,13 +150,11 @@ mod test {
     #[test]
     fn test_get_peak() {
         let peaks = get_peaks();
-        assert_eq!(
+        assert!(
             peaks
                 .iter()
-                .filter(|named_place| { named_place.name == "Niesen" })
-                .count(),
-            1,
-            "Niesen should exist exactly 1 times"
+                .any(|peak| peak.name == "Niesen" && peak.altitude == 2362),
+            "the Niesen above Lake Thun should exist"
         );
     }
 }

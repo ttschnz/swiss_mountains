@@ -90,7 +90,7 @@ pub async fn prepare_data(
         swissalti3d_datapoint_percent
     );
     let complete_altitude_data =
-        swissalti3d::cache::get_from_cache(swissalti3d_datapoint_percent, &bounding_box).await?;
+        swissalti3d::cache::get_from_cache(100.0, &bounding_box).await?;
     let altitude_data = complete_altitude_data
         .iter()
         .filter(|(x, y, _z)| {
@@ -105,7 +105,7 @@ pub async fn prepare_data(
         swissimage_datapoint_percent
     );
     let image_data =
-        swissimage::cache::get_from_cache(swissimage_datapoint_percent, &bounding_box).await?;
+        swissimage::cache::get_from_cache(100.0, &bounding_box).await?;
 
     debug!(
         "working with {} altitude points and {} color points",

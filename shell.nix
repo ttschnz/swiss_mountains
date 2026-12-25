@@ -2,6 +2,7 @@
 
 pkgs.mkShell {
   buildInputs = [
+    pkgs.expat
     pkgs.rustc          # Rust compiler
     pkgs.cargo          # Rust package manager
     pkgs.pkg-config     # pkg-config for discovering native libs
@@ -27,5 +28,6 @@ pkgs.mkShell {
     pkgs.xorg.libxcb
   ];
   LD_LIBRARY_PATH="${pkgs.mesa}/lib:${pkgs.libGL}/lib:${pkgs.libspatialite}/lib:$LD_LIBRARY_PATH";
-
+  PKG_CONFIG_PATH = "${pkgs.expat.dev}/lib/pkgconfig";
+# run export EXPAT_NO_PKG_CONFIG=0 after nix-shell
 }

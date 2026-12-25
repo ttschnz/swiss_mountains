@@ -42,7 +42,7 @@ struct Cli {
         long = "peak_x",
         help = "X-coordinate of a single peak to render",
         conflicts_with_all = ["region_name", "region_type"],
-        requires="peak_x"
+        requires="peak_y"
     )]
     peak_x: Option<u32>,
     #[arg(
