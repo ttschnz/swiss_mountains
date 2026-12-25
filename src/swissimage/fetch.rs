@@ -10,7 +10,7 @@ use tiff::decoder::{Decoder, DecodingResult};
 
 // Request download at:
 // https://ogd.swisstopo.admin.ch/services/swiseld/services/assets/ch.swisstopo.swissimage-dop10/search?format=image%2Ftiff%3B%20application%3Dgeotiff%3B%20profile%3Dcloud-optimized&resolution=2.0&srid=2056&state=current&csv=true
-const URL_LIST: &str = include_str!("ch.swisstopo.swissimage.csv");
+const URL_LIST: &str = include_str!("../../data/raw/ch.swisstopo.swissimage.csv");
 
 pub fn get_url_list(searching_box: &BoundingBox) -> Result<Vec<String>> {
     let mut url_list = vec![];

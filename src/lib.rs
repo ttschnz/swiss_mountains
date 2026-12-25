@@ -1,3 +1,4 @@
+pub mod peaks;
 pub mod swissalti3d;
 pub mod swissboundaries;
 pub mod swissimage;

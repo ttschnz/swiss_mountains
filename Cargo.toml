@@ -5,7 +5,6 @@ edition = "2021"
 
 [lib]
 name = "swiss_mountains"
-crate-type = ["cdylib"]
 
 [dependencies]
 anyhow = "1.0.99"
@@ -36,3 +35,7 @@ yuv = "0.8.6"
 zip = "4.6.0"
 clap = { version = "4.5.50", features = ["derive"] }
 clap-num = "1.2.0"
+
+[dev-dependencies]
+csv = "1.3.1"
+rusqlite = { version = "0.32.1", features = ["bundled"] }

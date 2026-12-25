@@ -44,7 +44,7 @@ pub fn render_mesh(
     let center = aabb.center();
     let diag = (aabb.max() - aabb.min()).magnitude();
     let fov: f32 = 55.0;
-    let distance = diag / (3.0*(fov.to_radians() * 0.5).tan());
+    let distance = diag / (3.0 * (fov.to_radians() * 0.5).tan());
 
     let elevation_rad = elevation_angle.to_radians() as f32;
     let azimutal_rad = azimutal_angle.to_radians() as f32;
@@ -63,7 +63,7 @@ pub fn render_mesh(
         center,              // target
         vec3(0.0, 1.0, 0.0), // up vector
         degrees(fov),        // field of view
-        distance/10.0,                // near plane
+        distance / 10.0,     // near plane
         distance * 10.0,     // far plane safely beyond mesh
     );
 

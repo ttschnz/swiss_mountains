@@ -9,7 +9,7 @@ use zip::ZipArchive;
 
 // Request download at:
 // https://ogd.swisstopo.admin.ch/services/swiseld/services/assets/ch.swisstopo.swissalti3d/search?format=application%2Fx.ascii-xyz%2Bzip&resolution=2.0&srid=2056&state=current&csv=true
-const URL_LIST: &str = include_str!("ch.swisstopo.swissalti3d.csv");
+const URL_LIST: &str = include_str!("../../data/raw/ch.swisstopo.swissalti3d.csv");
 
 pub fn get_url_list(searching_box: &BoundingBox) -> Result<Vec<String>> {
     let mut url_list = vec![];

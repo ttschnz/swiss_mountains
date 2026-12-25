@@ -1,5 +1,5 @@
-docs/assets/Niesen.webp filter=lfs diff=lfs merge=lfs -text
-source/swissnames3d_pkt/swissNAMES3D_PKT.csv filter=lfs diff=lfs merge=lfs -text
-docs/assets/Mountains.apkg filter=lfs diff=lfs merge=lfs -text
-*.csv filter=lfs diff=lfs merge=lfs -text
-src/swissboundaries/swissBOUNDARIES3D_1_5_LV95_LN02.gpkg filter=lfs diff=lfs merge=lfs -text
+# Raw swisstopo downloads. Only needed to regenerate the tables in data/, see
+# examples/update_data.rs. They are not fetched by default, see .lfsconfig.
+data/raw/** filter=lfs diff=lfs merge=lfs -text
+
+docs/assets/*.apkg filter=lfs diff=lfs merge=lfs -text

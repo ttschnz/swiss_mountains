@@ -10,7 +10,7 @@ use tokio_rusqlite::Connection;
 // Download db (gpkg.zip) from https://www.swisstopo.admin.ch/en/landscape-model-swissboundaries3d
 // and run SELECT InitSpatialMetaData() on it
 
-static DB: &[u8] = include_bytes!("swissBOUNDARIES3D_1_5_LV95_LN02.gpkg");
+static DB: &[u8] = include_bytes!("../../data/raw/swissBOUNDARIES3D_1_5_LV95_LN02.gpkg");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 #[clap(rename_all = "kebab_case")]

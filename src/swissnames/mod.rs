@@ -121,7 +121,7 @@ impl NamedPlace {
     }
 }
 
-const SWISSNAMES: &str = include_str!("./swissNAMES3D_PKT.csv");
+const SWISSNAMES: &str = include_str!("../../data/raw/swissNAMES3D_PKT.csv");
 
 pub fn get_peaks() -> Vec<NamedPlace> {
     let mut rdr = ReaderBuilder::new()
