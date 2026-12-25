@@ -1,10 +1,13 @@
+pub mod camera;
 pub mod files;
 pub mod peaks;
 mod progress;
+pub mod render;
 pub mod swissalti3d;
 pub mod swissboundaries;
 pub mod swissimage;
 pub mod swissnames;
+pub mod terrain;
 pub mod terrain_viz;
 pub mod tiles;
 mod utils;

@@ -11,6 +11,8 @@ mod store;
 
 use std::sync::LazyLock;
 
+#[cfg(test)]
+pub use store::synthetic;
 pub use store::{TileRequest, TileStore};
 
 /// A square kilometre, identified by the LV95 coordinates of its south-west corner

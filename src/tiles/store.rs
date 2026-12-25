@@ -314,28 +314,85 @@ impl Downloader {
     }
 }
 
+/// Tiles with made up content for tests.
+#[cfg(test)]
+pub mod synthetic {
+    use super::*;
+    use std::io::Cursor;
+    use tiff::encoder::{colortype, TiffEncoder};
+
+    /// Creates a store with the given tiles. Heights and colors are given as a function
+    /// of the LV95 coordinates in metres.
+    pub fn store(
+        directory: &std::path::Path,
+        tiles: impl IntoIterator<Item = Tile>,
+        height: impl Fn(f64, f64) -> f32,
+        color: impl Fn(f64, f64) -> [u8; 3],
+    ) -> TileStore {
+        let store = TileStore::offline(directory);
+        for tile in tiles {
+            let save = |dataset, content: Vec<u8>| {
+                let path = store
+                    .path(dataset, tile, Detail::Full)
+                    .expect("no such tile");
+                write_atomically(&path, &content).unwrap();
+            };
+            save(Dataset::SwissAlti3d, file(tile, |e, n| vec![height(e, n)]));
+            save(
+                Dataset::SwissImage,
+                image_file(tile, |e, n| color(e, n).to_vec()),
+            );
+        }
+        store
+    }
+
+    /// The value of all pixels of a tile.
+    fn pixels<T>(tile: Tile, width: u32, value: impl Fn(f64, f64) -> Vec<T>) -> Vec<T> {
+        let metres = |index: u32| (f64::from(index) + 0.5) * 1000.0 / f64::from(width);
+        let (west, north) = (f64::from(tile.e) * 1000.0, f64::from(tile.n + 1) * 1000.0);
+        (0..width * width)
+            .flat_map(|i| value(west + metres(i % width), north - metres(i / width)))
+            .collect()
+    }
+
+    /// A file with the same structure as the real ones: one image at 2 m and one at 4 m.
+    pub fn file(tile: Tile, value: impl Fn(f64, f64) -> Vec<f32>) -> Vec<u8> {
+        let mut file = Cursor::new(vec![]);
+        let mut encoder = TiffEncoder::new(&mut file).unwrap();
+        for width in [500, 250] {
+            encoder
+                .write_image::<colortype::Gray32Float>(width, width, &pixels(tile, width, &value))
+                .unwrap();
+        }
+        file.into_inner()
+    }
+
+    fn image_file(tile: Tile, value: impl Fn(f64, f64) -> Vec<u8>) -> Vec<u8> {
+        let mut file = Cursor::new(vec![]);
+        let mut encoder = TiffEncoder::new(&mut file).unwrap();
+        for width in [500, 250] {
+            encoder
+                .write_image::<colortype::RGB8>(width, width, &pixels(tile, width, &value))
+                .unwrap();
+        }
+        file.into_inner()
+    }
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
-    use tiff::encoder::{colortype::Gray32Float, TiffEncoder};
 
     const TILE: Tile = Tile { e: 2603, n: 1259 };
     /// The first part of the file, which contains the overview.
     const PREFIX: &[u8] = include_bytes!("../../tests/data/swissalti3d_2019_2603-1259_4m.tif");
 
-    /// A file with the same structure as the real ones.
+    /// A whole file, which contains the same height everywhere.
     fn full_file() -> Vec<u8> {
-        let mut file = std::io::Cursor::new(vec![]);
-        let mut encoder = TiffEncoder::new(&mut file).unwrap();
-        for (width, value) in [(500, 2.0), (250, 4.0)] {
-            encoder
-                .write_image::<Gray32Float>(width, width, &vec![value; (width * width) as usize])
-                .unwrap();
-        }
-        file.into_inner()
+        synthetic::file(TILE, |_, _| vec![1234.0])
     }
 
     fn response(status: &str, body: &[u8]) -> Vec<u8> {
@@ -428,10 +485,10 @@ mod test {
         store.fetch([request(Detail::Full)]);
         assert_eq!(requests.lock().unwrap().len(), 4);
         let heights = store.heights(TILE, Detail::Full).unwrap().unwrap();
-        assert_eq!(heights, vec![2.0; 500 * 500]);
+        assert_eq!(heights, vec![1234.0; 500 * 500]);
         // the full file contains the overview as well
         let heights = store.heights(TILE, Detail::Overview).unwrap().unwrap();
-        assert_eq!(heights, vec![4.0; 250 * 250]);
+        assert_eq!(heights, vec![1234.0; 250 * 250]);
     }
 
     #[test]

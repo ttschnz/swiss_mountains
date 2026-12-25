@@ -2,19 +2,25 @@
 
 use std::io::Cursor;
 
-use anyhow::{bail, ensure, Result};
+use anyhow::{bail, ensure, Context, Result};
 use tiff::decoder::{ChunkType, Decoder, DecodingResult};
-use tiff::tags::Tag;
+use tiff::tags::{CompressionMethod, Predictor, Tag};
 use tiff::ColorType;
+use weezl::{decode::Decoder as LzwDecoder, BitOrder};
 
 use super::Detail;
 
 /// Heights in metres from north to south and west to east. Pixels without data are
 /// NaN.
 pub fn heights(bytes: &[u8], detail: Detail) -> Result<Vec<f32>> {
-    let mut decoder = open(bytes, detail)?;
-    let DecodingResult::F32(mut heights) = decoder.read_image()? else {
-        bail!("expected 32 bit floating point values");
+    let mut image = Image::open(bytes, detail)?;
+    let mut heights = if image.has_lzw_tiles()? {
+        image.read_lzw_tiles()?
+    } else {
+        match image.decoder.read_image()? {
+            DecodingResult::F32(heights) => heights,
+            _ => bail!("expected 32 bit floating point values"),
+        }
     };
     for height in &mut heights {
         // areas without data are marked with -9999
@@ -27,7 +33,7 @@ pub fn heights(bytes: &[u8], detail: Detail) -> Result<Vec<f32>> {
 
 /// Interleaved RGB values from north to south and west to east.
 pub fn image(bytes: &[u8], detail: Detail) -> Result<Vec<u8>> {
-    let mut decoder = open(bytes, detail)?;
+    let mut decoder = Image::open(bytes, detail)?.decoder;
     let color = decoder.colortype()?;
     let DecodingResult::U8(mut pixels) = decoder.read_image()? else {
         bail!("expected 8 bit values");
@@ -44,33 +50,91 @@ pub fn image(bytes: &[u8], detail: Detail) -> Result<Vec<u8>> {
     Ok(pixels)
 }
 
-fn open(bytes: &[u8], detail: Detail) -> Result<Decoder<Cursor<&[u8]>>> {
-    let mut decoder = Decoder::new(Cursor::new(bytes))?;
-    if detail == Detail::Overview {
-        decoder.next_image()?;
-    }
-    let width = detail.tile_width() as u32;
-    let dimensions = decoder.dimensions()?;
-    ensure!(
-        dimensions == (width, width),
-        "expected {width}x{width} pixels, found {dimensions:?}"
-    );
+/// One of the images in a file, and the location of its parts.
+struct Image<'a> {
+    bytes: &'a [u8],
+    width: usize,
+    decoder: Decoder<Cursor<&'a [u8]>>,
+    /// Compressed parts of the image.
+    chunks: Vec<&'a [u8]>,
+}
 
-    // Truncated images would be filled up with gray without any error.
-    let (offsets, sizes) = match decoder.get_chunk_type() {
-        ChunkType::Tile => (Tag::TileOffsets, Tag::TileByteCounts),
-        ChunkType::Strip => (Tag::StripOffsets, Tag::StripByteCounts),
-    };
-    let offsets = decoder.get_tag_u64_vec(offsets)?;
-    let sizes = decoder.get_tag_u64_vec(sizes)?;
-    ensure!(
-        offsets
+impl<'a> Image<'a> {
+    fn open(bytes: &'a [u8], detail: Detail) -> Result<Self> {
+        let mut decoder = Decoder::new(Cursor::new(bytes))?;
+        if detail == Detail::Overview {
+            decoder.next_image()?;
+        }
+        let width = detail.tile_width();
+        let dimensions = decoder.dimensions()?;
+        ensure!(
+            dimensions == (width as u32, width as u32),
+            "expected {width}x{width} pixels, found {dimensions:?}"
+        );
+
+        let (offsets, sizes) = match decoder.get_chunk_type() {
+            ChunkType::Tile => (Tag::TileOffsets, Tag::TileByteCounts),
+            ChunkType::Strip => (Tag::StripOffsets, Tag::StripByteCounts),
+        };
+        let offsets = decoder.get_tag_u64_vec(offsets)?;
+        let sizes = decoder.get_tag_u64_vec(sizes)?;
+        // This has to be checked, because the decoder does not complain about truncated
+        // images, but fills them up with gray.
+        let chunks = offsets
             .iter()
             .zip(&sizes)
-            .all(|(offset, size)| offset + size <= bytes.len() as u64),
-        "the file is incomplete"
-    );
-    Ok(decoder)
+            .map(|(offset, size)| bytes.get(*offset as usize..(offset + size) as usize))
+            .collect::<Option<Vec<_>>>()
+            .context("the file is incomplete")?;
+        Ok(Self {
+            bytes,
+            width,
+            decoder,
+            chunks,
+        })
+    }
+
+    fn has_lzw_tiles(&mut self) -> Result<bool> {
+        let tag = |decoder: &mut Decoder<_>, tag| decoder.find_tag_unsigned::<u16>(tag);
+        let compression = tag(&mut self.decoder, Tag::Compression)?;
+        let predictor = tag(&mut self.decoder, Tag::Predictor)?.unwrap_or(1);
+        Ok(self.decoder.get_chunk_type() == ChunkType::Tile
+            && self.decoder.colortype()? == ColorType::Gray(32)
+            && self.bytes.starts_with(b"II")
+            && compression == Some(CompressionMethod::LZW.to_u16())
+            && predictor == Predictor::None.to_u16())
+    }
+
+    /// Does the same as `Decoder::read_image`, which fails for 6 % of the files with
+    /// "no lzw end code found", even though they are fine.
+    fn read_lzw_tiles(&self) -> Result<Vec<f32>> {
+        let (tile_width, tile_height) = self.decoder.chunk_dimensions();
+        let (tile_width, tile_height) = (tile_width as usize, tile_height as usize);
+        let tiles_per_row = self.width.div_ceil(tile_width);
+        let mut image = vec![f32::NAN; self.width * self.width];
+        for (index, compressed) in self.chunks.iter().enumerate() {
+            let mut tile = Vec::with_capacity(tile_width * tile_height * 4);
+            LzwDecoder::with_tiff_size_switch(BitOrder::Msb, 8)
+                .into_vec(&mut tile)
+                .decode_all(compressed)
+                .status?;
+            ensure!(
+                tile.len() == tile_width * tile_height * 4,
+                "tile {index} has the wrong size"
+            );
+            let left = index % tiles_per_row * tile_width;
+            let top = index / tiles_per_row * tile_height;
+            // tiles at the border are larger than necessary
+            let rows = tile.chunks_exact(tile_width * 4);
+            for (row, line) in (top..self.width).zip(rows) {
+                let target = &mut image[row * self.width + left..(row + 1) * self.width];
+                for (target, value) in target.iter_mut().zip(line.as_chunks().0) {
+                    *target = f32::from_le_bytes(*value);
+                }
+            }
+        }
+        Ok(image)
+    }
 }
 
 /// Conversion according to ITU-R BT.601, as used by JPEG.
@@ -94,6 +158,8 @@ mod test {
     // version. Most of the tile is outside of Switzerland. The expected values
     // were determined with a different decoder (python tifffile).
     const HEIGHTS: &[u8] = include_bytes!("../../tests/data/swissalti3d_2019_2603-1259_4m.tif");
+    /// A tile on Lake Thun, which can not be decoded by [Decoder::read_image].
+    const LAKE: &[u8] = include_bytes!("../../tests/data/swissalti3d_2019_2620-1169_4m.tif");
     const IMAGE: &[u8] = include_bytes!("../../tests/data/swissimage-dop10_2024_2603-1259_4m.tif");
 
     #[test]
@@ -104,6 +170,23 @@ mod test {
         assert_eq!(heights[153 * 250 + 249], 480.7025);
         assert_eq!(heights[227 * 250 + 189], 525.1877);
         assert_eq!(heights[249 * 250 + 249], 520.64655);
+    }
+
+    #[test]
+    fn decodes_heights_with_small_last_tile() {
+        let heights = heights(LAKE, Detail::Overview).unwrap();
+        for (row, column, expected) in [
+            (0, 0, 640.95258),
+            (0, 249, 557.66333),
+            (127, 128, 557.66296),
+            (128, 127, 557.66296),
+            (249, 249, 557.65985),
+            (60, 200, 557.66284),
+        ] {
+            let actual: f32 = heights[row * 250 + column];
+            assert!((actual - expected).abs() < 1e-4, "{row}/{column}: {actual}");
+        }
+        assert!(heights.iter().all(|height| (557.0..700.0).contains(height)));
     }
 
     #[test]

@@ -1,0 +1,421 @@
+//! The terrain around a peak.
+
+use anyhow::{ensure, Result};
+use fast_image_resize::images::TypedImage;
+use fast_image_resize::pixels::{U8x3, F32};
+use fast_image_resize::{FilterType, PixelTrait, ResizeAlg, ResizeOptions, Resizer};
+use rayon::prelude::*;
+
+use crate::tiles::{Dataset, Detail, Tile, TileRequest, TileStore};
+
+/// Color of terrain for which there is no aerial image.
+const NO_IMAGE: [u8; 3] = [110, 112, 108];
+
+/// A circle on the map. All values are in metres, the center is in LV95 coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Area {
+    pub easting: i32,
+    pub northing: i32,
+    pub radius: i32,
+}
+
+/// How finely the terrain is sampled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Resolution {
+    /// Number of heights along the diameter.
+    pub grid: usize,
+    /// Number of image pixels along the diameter.
+    pub texture: usize,
+}
+
+/// Heights and an aerial image for an area, sampled on regular, north aligned grids
+/// which cover the square around the circle.
+///
+/// The coordinate system is the one of the map: x points east, y north, and z up,
+/// all in metres. The origin is the center of the area at sea level. This means that
+/// anything with known LV95 coordinates can be placed in the scene by subtracting
+/// the center.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Patch {
+    pub area: Area,
+    /// Number of heights per side.
+    pub grid: usize,
+    /// Altitudes row by row from north to south, each from west to east. NaN outside
+    /// of the circle and where there is no data.
+    pub heights: Vec<f32>,
+    /// Number of image pixels per side.
+    pub texture_size: usize,
+    /// RGB values in the same order as the heights.
+    pub texture: Vec<u8>,
+}
+
+impl Area {
+    /// All tiles that are necessary to load this area.
+    pub fn requests(self, resolution: Resolution) -> Vec<TileRequest> {
+        [
+            (Dataset::SwissAlti3d, resolution.grid),
+            (Dataset::SwissImage, resolution.texture),
+        ]
+        .into_iter()
+        .flat_map(|(dataset, samples)| {
+            let detail = self.detail(samples);
+            self.tiles(samples)
+                .into_iter()
+                .map(move |tile| TileRequest {
+                    dataset,
+                    tile,
+                    detail,
+                })
+        })
+        .collect()
+    }
+
+    /// Distance between two samples in metres.
+    fn spacing(self, samples: usize) -> f64 {
+        2.0 * f64::from(self.radius) / samples as f64
+    }
+
+    fn detail(self, samples: usize) -> Detail {
+        Detail::for_spacing(self.spacing(samples))
+    }
+
+    fn tiles(self, samples: usize) -> Vec<Tile> {
+        // samples at the border take the area around them into account
+        let margin = self.spacing(samples).ceil() as i32;
+        Tile::covering_circle(self.easting, self.northing, self.radius + margin)
+    }
+
+    /// Whether a sample is within the circle. Uses integers to get the same result in
+    /// the viewer.
+    pub fn is_inside(row: usize, column: usize, samples: usize) -> bool {
+        let distance_squared = |index: usize| (2 * index as i64 + 1 - samples as i64).pow(2);
+        distance_squared(row) + distance_squared(column) < (samples as i64).pow(2)
+    }
+}
+
+impl Patch {
+    /// Loads and resamples the terrain. Fails if there are no heights at all.
+    pub fn load(store: &TileStore, area: Area, resolution: Resolution) -> Result<Self> {
+        let Resolution { grid, texture } = resolution;
+        ensure!(
+            area.radius > 0 && grid > 1 && texture > 0,
+            "nothing to load"
+        );
+
+        // The average of all pixels around a sample. If any of them is NaN, the result
+        // is so too.
+        let heights = sample(
+            area,
+            grid,
+            FilterType::Box,
+            F32::new(f32::NAN),
+            |tile, detail| store.heights(tile, detail),
+            |[height]: [f32; 1]| F32::new(height),
+        )?;
+        let heights: Vec<f32> = heights
+            .into_iter()
+            .enumerate()
+            .map(|(index, height)| {
+                if Area::is_inside(index / grid, index % grid, grid) {
+                    height.0
+                } else {
+                    f32::NAN
+                }
+            })
+            .collect();
+        ensure!(
+            heights.iter().any(|height| height.is_finite()),
+            "there is no height data for {area:?}"
+        );
+
+        let pixels = sample(
+            area,
+            texture,
+            FilterType::Lanczos3,
+            U8x3::new(NO_IMAGE),
+            |tile, detail| store.image(tile, detail),
+            |color: [u8; 3]| U8x3::new(color),
+        )?;
+        let mut pixels: Vec<[u8; 3]> = pixels.into_iter().map(|pixel| pixel.0).collect();
+        fill_corners(&mut pixels, texture);
+
+        Ok(Self {
+            area,
+            grid,
+            heights,
+            texture_size: texture,
+            texture: pixels.into_flattened(),
+        })
+    }
+
+    /// Position of a sample in metres relative to the center, towards east and north.
+    pub fn position(&self, row: usize, column: usize) -> (f32, f32) {
+        let radius = self.area.radius as f32;
+        let coordinate = |index: usize| (2 * index + 1) as f32 / self.grid as f32 * radius - radius;
+        (coordinate(column), -coordinate(row))
+    }
+
+    /// The radius up to which the terrain should be drawn, where 1 is the side length of
+    /// the texture. It is slightly smaller than the circle with data, so that there are
+    /// complete grid cells everywhere along the border.
+    pub fn visible_radius(&self) -> f32 {
+        0.5 - 1.5 / self.grid as f32
+    }
+}
+
+#[cfg(test)]
+impl Patch {
+    /// Made up terrain for tests. Heights and colors are a function of the distance to
+    /// the center towards east and north.
+    pub fn synthetic(
+        radius: i32,
+        grid: usize,
+        texture_size: usize,
+        height: impl Fn(f32, f32) -> f32,
+        color: impl Fn(f32, f32) -> [u8; 3],
+    ) -> Self {
+        let area = Area {
+            easting: 2_600_000,
+            northing: 1_200_000,
+            radius,
+        };
+        let points = |samples: usize| {
+            let position = move |index| (2 * index + 1) as f32 / samples as f32 * radius as f32;
+            (0..samples * samples).map(move |index| {
+                (
+                    position(index % samples) - radius as f32,
+                    radius as f32 - position(index / samples),
+                )
+            })
+        };
+        let heights = points(grid).enumerate().map(|(index, (x, y))| {
+            if Area::is_inside(index / grid, index % grid, grid) {
+                height(x, y)
+            } else {
+                f32::NAN
+            }
+        });
+        Self {
+            area,
+            grid,
+            heights: heights.collect(),
+            texture_size,
+            texture: points(texture_size)
+                .flat_map(|(x, y)| color(x, y))
+                .collect(),
+        }
+    }
+}
+
+/// Loads all tiles of an area and samples them on a regular grid.
+///
+/// `background` is used where there are no tiles.
+fn sample<P, T, const N: usize>(
+    area: Area,
+    samples: usize,
+    filter: FilterType,
+    background: P,
+    load: impl Fn(Tile, Detail) -> Result<Option<Vec<T>>> + Sync,
+    to_pixel: impl Fn([T; N]) -> P + Sync,
+) -> Result<Vec<P>>
+where
+    P: PixelTrait,
+    T: Copy + Send,
+{
+    let detail = area.detail(samples);
+    let tiles = area.tiles(samples);
+    let (east, north) = (|tile: &Tile| tile.e, |tile: &Tile| tile.n);
+    let (west, east) = (
+        tiles.iter().map(east).min().unwrap_or(0),
+        tiles.iter().map(east).max().unwrap_or(0),
+    );
+    let (south, north) = (
+        tiles.iter().map(north).min().unwrap_or(0),
+        tiles.iter().map(north).max().unwrap_or(0),
+    );
+
+    // Combine the tiles to one image. This is done sequentially, as each row consists
+    // of several tiles, but it is only a copy.
+    let tile_width = detail.tile_width();
+    let width = (east - west + 1) as usize * tile_width;
+    let height = (north - south + 1) as usize * tile_width;
+    let mut mosaic = vec![background; width * height];
+    let loaded = tiles
+        .par_iter()
+        .map(|tile| Ok((*tile, load(*tile, detail)?)))
+        .collect::<Result<Vec<_>>>()?;
+    for (tile, data) in loaded {
+        let Some(data) = data else { continue };
+        let left = (tile.e - west) as usize * tile_width;
+        let top = (north - tile.n) as usize * tile_width;
+        for (row, line) in data.chunks_exact(tile_width * N).enumerate() {
+            let start = (top + row) * width + left;
+            for (target, value) in mosaic[start..start + tile_width]
+                .iter_mut()
+                .zip(line.as_chunks().0)
+            {
+                *target = to_pixel(*value);
+            }
+        }
+    }
+
+    // Pixels per metre is constant, so the area is an axis aligned square in the image.
+    let pixel_size = f64::from(detail.pixel_size());
+    let left = f64::from(area.easting - area.radius - west * Tile::SIZE) / pixel_size;
+    let top = f64::from((north + 1) * Tile::SIZE - area.northing - area.radius) / pixel_size;
+    let side = 2.0 * f64::from(area.radius) / pixel_size;
+    let source = TypedImage::from_pixels(width as u32, height as u32, mosaic)?;
+    let mut target = TypedImage::from_pixels(
+        samples as u32,
+        samples as u32,
+        vec![background; samples * samples],
+    )?;
+    let options = ResizeOptions::new()
+        .crop(left, top, side, side)
+        .resize_alg(ResizeAlg::Convolution(filter));
+    Resizer::new().resize_typed(&source, &mut target, &options)?;
+    Ok(target.pixels().to_vec())
+}
+
+/// Replaces the pixels outside of the circle, which are never visible, by the average
+/// color, so they do not take up any space in compressed images.
+fn fill_corners(pixels: &mut [[u8; 3]], size: usize) {
+    // keep some more, because pixels get mixed with their neighbours when scaled down
+    let is_visible = |index: usize| {
+        let distance = |index: usize| index as f32 + 0.5 - size as f32 / 2.0;
+        distance(index / size).hypot(distance(index % size)) < size as f32 / 2.0 + 4.0
+    };
+    let mut sum = [0u64; 3];
+    let mut count = 0;
+    for (_, pixel) in pixels.iter().enumerate().filter(|(i, _)| is_visible(*i)) {
+        for (sum, value) in sum.iter_mut().zip(pixel) {
+            *sum += u64::from(*value);
+        }
+        count += 1;
+    }
+    let average = sum.map(|sum| (sum / count.max(1)) as u8);
+    for (_, pixel) in pixels
+        .iter_mut()
+        .enumerate()
+        .filter(|(i, _)| !is_visible(*i))
+    {
+        *pixel = average;
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use crate::tiles::synthetic;
+
+    const AREA: Area = Area {
+        easting: 2_600_300,
+        northing: 1_170_600,
+        radius: 700,
+    };
+    const RESOLUTION: Resolution = Resolution {
+        grid: 70,
+        texture: 100,
+    };
+
+    /// Rises by 20 % towards east and by 5 % towards north.
+    fn slope(e: f64, n: f64) -> f32 {
+        (1000.0 + 0.2 * (e - 2_600_300.0) + 0.05 * (n - 1_170_600.0)) as f32
+    }
+
+    /// Red in the east, green in the north.
+    fn quadrants(e: f64, n: f64) -> [u8; 3] {
+        [
+            if e > 2_600_300.0 { 200 } else { 0 },
+            if n > 1_170_600.0 { 200 } else { 0 },
+            50,
+        ]
+    }
+
+    fn tiles() -> Vec<Tile> {
+        AREA.tiles(RESOLUTION.grid)
+    }
+
+    #[test]
+    fn east_is_right_and_north_is_up() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = synthetic::store(directory.path(), tiles(), slope, quadrants);
+        let patch = Patch::load(&store, AREA, RESOLUTION).unwrap();
+
+        assert_eq!(patch.position(0, 0), (-690.0, 690.0));
+        assert_eq!(patch.position(69, 35), (10.0, -690.0));
+        for row in 0..patch.grid {
+            for column in 0..patch.grid {
+                let height = patch.heights[row * patch.grid + column];
+                let (x, y) = patch.position(row, column);
+                if x.hypot(y) < 700.0 {
+                    let expected = 1000.0 + 0.2 * x + 0.05 * y;
+                    assert!((height - expected).abs() < 0.1, "{height} != {expected}");
+                } else {
+                    assert!(height.is_nan());
+                }
+            }
+        }
+
+        let color = |row: usize, column: usize| {
+            let index = (row * patch.texture_size + column) * 3;
+            <[u8; 3]>::try_from(&patch.texture[index..index + 3]).unwrap()
+        };
+        assert_eq!(color(30, 30), [0, 200, 50], "north-west");
+        assert_eq!(color(30, 70), [200, 200, 50], "north-east");
+        assert_eq!(color(70, 30), [0, 0, 50], "south-west");
+        assert_eq!(color(70, 70), [200, 0, 50], "south-east");
+    }
+
+    #[test]
+    fn missing_tiles_leave_holes() {
+        let directory = tempfile::tempdir().unwrap();
+        let north = tiles().into_iter().filter(|tile| tile.n >= 1170);
+        let store = synthetic::store(directory.path(), north, slope, quadrants);
+        let patch = Patch::load(&store, AREA, RESOLUTION).unwrap();
+        // the tile border is 600 m south of the center
+        for row in 0..patch.grid {
+            let height = patch.heights[row * patch.grid + patch.grid / 2];
+            let (_, y) = patch.position(row, patch.grid / 2);
+            assert_eq!(height.is_nan(), y < -600.0, "at {y}");
+        }
+    }
+
+    #[test]
+    fn fails_without_any_data() {
+        let store = TileStore::offline("does/not/exist");
+        let error = Patch::load(&store, AREA, RESOLUTION).unwrap_err();
+        assert!(error.to_string().contains("no height data"));
+    }
+
+    #[test]
+    fn requests_the_cheapest_sufficient_resolution() {
+        let requests = AREA.requests(Resolution {
+            grid: 100,
+            texture: 1400,
+        });
+        let detail = |dataset| {
+            let mut details = requests
+                .iter()
+                .filter(|request| request.dataset == dataset)
+                .map(|request| request.detail);
+            let first = details.next().unwrap();
+            assert!(details.all(|detail| detail == first));
+            first
+        };
+        assert_eq!(detail(Dataset::SwissAlti3d), Detail::Overview); // every 14 m
+        assert_eq!(detail(Dataset::SwissImage), Detail::Full); // every metre
+    }
+
+    #[test]
+    fn corners_get_the_average_color() {
+        let mut pixels = vec![[0, 0, 0]; 40 * 40];
+        for pixel in &mut pixels[..20 * 40] {
+            *pixel = [100, 200, 0];
+        }
+        fill_corners(&mut pixels, 40);
+        assert_eq!(pixels[0], [50, 100, 0]);
+        assert_eq!(pixels[40 * 40 - 1], [50, 100, 0]);
+        assert_eq!(pixels[10 * 40 + 20], [100, 200, 0]);
+    }
+}
