@@ -11,3 +11,5 @@ pub mod terrain;
 pub mod terrain_viz;
 pub mod tiles;
 mod utils;
+pub mod viewer;
+pub mod webp;
