@@ -110,6 +110,38 @@ AnkiMobile [does not support webm](https://github.com/kitschpatrol/yanki/blob/ma
 AVIF would be an alternative to WebP, but it is not supported by older devices, and needs a
 large library to create it.
 
+## On a phone
+
+Measured with AnkiDroid 2.25 on a Pixel 6a (2022), using the power sensors it has for each
+component. `--sampling` sets the number of points per side. *Power* is what the card needs in
+addition to the same one with a still picture, which takes 0.3 to 0.4 W together with the
+display. *Outline* is how far the skyline is off on average compared to 2000 points, where the
+picture is 1133 pixels wide.
+
+| points   | triangles | file    | visible | GPU busy        | power  | outline    |
+|---------:|----------:|--------:|--------:|----------------:|-------:|-----------:|
+| 125      | 24 000    | 0.58 MB | 0.2 s   | 7 %             | 0.25 W | 2.5 pixels |
+| 250      | 97 000    | 0.60 MB | 0.3 s   | 11 %            | 0.27 W | 1.3 pixels |
+| **500**  | 391 000   | 0.67 MB | 0.3 s   | 27 %            | 0.31 W | 0.5 pixels |
+| 1000     | 1 567 000 | 0.87 MB | 0.4 s   | 60 %            | 0.71 W | 0.2 pixels |
+| 2000     | 6 277 000 | 1.54 MB | 0.8 s   | 100 %, 22 fps   | 1.22 W |            |
+
+- **500 is enough.** More points are not visible, but need a lot more power. With 250, the
+  difference is hard to see too.
+- **It does not get hot.** While turning for 17 minutes without a break, the surface of the
+  phone stayed between 33 and 35 °C, compared to 32 °C with a still picture. With the GPU at
+  its limit, it reached 41 °C within 5 minutes.
+- With 500 points, the GPU stays at its lowest clock rate, from 1000 on it needs a higher
+  one. At full speed, a frame with 500 points takes 3 to 4 ms of the 33 ms that are
+  available.
+- Most of the power does not depend on the terrain, but on the number of frames: with almost
+  no triangles it is still 0.25 W, and each additional frame per second costs about 8 mW. An
+  animated WebP needs 0.2 W, even though it only has 10 frames per second.
+- Nothing is drawn while the screen is off.
+- What limits the number of triangles is a part of the GPU that does not depend on the number
+  of cores. An estimate for a cheap phone with 2 instead of 20 cores is 9 ms per frame, so
+  this should be fine as well.
+
 ## Drawing without a graphics card
 
 The library that was used (three-d) can only draw without a window through a version of

@@ -61,4 +61,4 @@ with them in mind:
 - The terrain ends at the national border, so e.g. the southern side of the Matterhorn is
   missing. swissALTIRegio covers the neighbouring countries as well, but there are no
   aerial images of them.
-- The viewer has not been tested on iOS and on an actual Android phone yet.
+- The viewer has not been tested on iOS yet, and on Android only with a Pixel 6a.

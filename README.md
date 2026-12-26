@@ -47,10 +47,11 @@ deleted at any time.
 | `viewer` (default) | 0.7 MB | The card contains the terrain, which is drawn while looking at it. Where that is not possible, there is a picture. |
 | `webp` | 4 MB | An animated image. Works without scripts and WebGL. |
 
-`viewer` was tested with Anki 26.09 on Linux. AnkiDroid was only simulated in Chromium so
-far, and AnkiMobile has not been tested. Both allow scripts, so it should work there too. If
-not, the picture is shown instead.
-[docs/performance.md](docs/performance.md) compares more formats.
+`viewer` was tested with Anki 26.09 on Linux, and with AnkiDroid 2.25 on a Pixel 6a.
+AnkiMobile has not been tested, but it allows scripts as well, so it should work there too.
+If not, the picture is shown instead.
+[docs/performance.md](docs/performance.md) compares more formats, and shows how much power
+this needs on a phone.
 
 ## Building
 All that is needed is [Rust](https://rustup.rs) and a C compiler.
