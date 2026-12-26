@@ -26,16 +26,16 @@ struct Cli {
     #[arg(short = 't', long, default_value_t = RegionType::Kantonsgebiet)]
     region_type: RegionType,
 
-    /// Only peaks whose name contains this
-    #[arg(long, group = "selection")]
-    name: Option<String>,
+    /// Only peaks whose name contains this. Can be used several times
+    #[arg(long = "name", group = "selection")]
+    names: Vec<String>,
 
     /// Only the peak which is closest to this LV95 east coordinate
     #[arg(
         long = "peak_x",
         group = "selection",
         requires = "peak_y",
-        conflicts_with_all = ["region_name", "name"]
+        conflicts_with_all = ["region_name", "names"]
     )]
     peak_x: Option<i32>,
 
@@ -151,9 +151,21 @@ impl Cli {
             deck_name += &format!("::{region}");
             file_name += &format!("_{region}");
         }
-        if let Some(name) = &self.name {
-            peaks.retain(|peak| peak.name_contains(name));
-            file_name += &format!("_{}", slug(name));
+        if !self.names.is_empty() {
+            peaks.retain(|peak| self.names.iter().any(|name| peak.name_contains(name)));
+            for name in &self.names {
+                ensure!(
+                    peaks.iter().any(|peak| peak.name_contains(name)),
+                    "there is no peak called {name}"
+                );
+            }
+            file_name += &match self.names.as_slice() {
+                names if names.len() > 3 => "_selection".to_string(),
+                names => names
+                    .iter()
+                    .map(|name| format!("_{}", slug(name)))
+                    .collect(),
+            };
         }
         if let (Some(size), Some(index)) = (self.batch_size, self.batch_index) {
             ensure!(size > 0, "batches can not be empty");
@@ -349,6 +361,14 @@ mod test {
             "Matterhorn"
         );
         assert!(select("--name xyz").is_err());
+
+        let peaks = select("--name matterhorn --name eiger").unwrap();
+        assert_eq!(peaks.file_name, "mountains_matterhorn_eiger.apkg");
+        assert!(peaks.peaks.iter().any(|peak| peak.name == "Eiger"));
+        assert!(peaks.peaks.iter().any(|peak| peak.name == "Matterhorn"));
+        assert!(select("--name matterhorn --name xyz").is_err());
+        let peaks = select("--name a --name b --name c --name d").unwrap();
+        assert_eq!(peaks.file_name, "mountains_selection.apkg");
     }
 
     #[test]
