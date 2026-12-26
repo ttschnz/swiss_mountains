@@ -117,6 +117,13 @@ impl View {
         [0, 1, 2].map(|i| self.forward[i] + x * self.right[i] + y * self.up[i])
     }
 
+    /// Whether a point is on the same side of the center as the camera: 1 in its direction, 0 to
+    /// its left and right, and negative behind the center.
+    pub fn front(&self, [x, y]: [f32; 2]) -> f32 {
+        let [forward_x, forward_y, _] = self.forward;
+        -(x * forward_x + y * forward_y) / (x.hypot(y) * forward_x.hypot(forward_y))
+    }
+
     /// The altitude at which a point of the surroundings is displayed. Mountains between the
     /// camera and the terrain are lowered, so they do not hide it. `border` is the altitude of
     /// the terrain in the same direction, and `radius` where it ends.
@@ -124,9 +131,7 @@ impl View {
         let distance = self.orbit.distance;
         let [camera_x, camera_y, height] = self.forward.map(|value| -distance * value);
         let (away, camera_away) = (x.hypot(y), camera_x.hypot(camera_y));
-        // 1 in the direction of the camera, and 0 to its left and right
-        let front = (x * camera_x + y * camera_y) / (away * camera_away);
-        let share = ((front - 0.2) / 0.4).clamp(0.0, 1.0);
+        let share = ((self.front([x, y]) - 0.2) / 0.4).clamp(0.0, 1.0);
         // from the border to slightly below the camera
         let progress = ((away - radius) / (camera_away - radius)).clamp(0.0, 1.0);
         let camera = self.orbit.target + height - BELOW_CAMERA * distance;

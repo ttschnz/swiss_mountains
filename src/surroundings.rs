@@ -194,6 +194,13 @@ impl Surroundings {
         [mix(OVERLAP, 1.0 - OVERLAP, part_of_turn), row]
     }
 
+    /// The point that belongs to a position on the image. Counterpart of [Self::on_image].
+    pub fn point_at(&self, [column, row]: [f32; 2]) -> [f32; 2] {
+        let distance = self.fade * (self.radius[1] / self.fade).powf(row);
+        let (sin, cos) = (TAU * (column - OVERLAP) / (1.0 - 2.0 * OVERLAP)).sin_cos();
+        [distance * sin, distance * cos]
+    }
+
     /// How much the terrain has already turned into the surroundings, from 0 to 1, and which
     /// position on the image it has. Nothing if it is too far inside.
     pub fn fade_at(&self, x: f32, y: f32) -> Option<(f32, [f32; 2])> {
@@ -367,6 +374,17 @@ mod test {
             let expected = heights.sum::<f32>() / 361.0;
             let actual = point(part_of_turn);
             assert!((actual - expected).abs() < 50.0, "{actual} != {expected}");
+        }
+    }
+
+    #[test]
+    fn positions_on_the_image_belong_to_points() {
+        let patch = patch(|_, _| 550.0);
+        let surroundings = Surroundings::new(&patch, &Mesh::new(&patch));
+        for [x, y] in [[3900.0, 100.0], [-9000.0, 2000.0], [-500.0, -20_000.0]] {
+            let (_, position) = surroundings.fade_at(x, y).unwrap();
+            let [actual_x, actual_y] = surroundings.point_at(position);
+            assert!((actual_x - x).hypot(actual_y - y) < 1.0, "{x} {y}");
         }
     }
 

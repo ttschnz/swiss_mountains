@@ -277,6 +277,29 @@
   }
 
   /**
+   * Moves all triangles to the end that reach further out than a distance, as they are drawn
+   * differently. Returns how many values belong to the others.
+   */
+  function moveEdge({ points, terrain }, distance) {
+    const isInside = (index) =>
+      points[3 * index] ** 2 + points[3 * index + 1] ** 2 <= distance ** 2;
+    const edge = [];
+    let count = 0;
+    for (let i = 0; i < terrain.length; i += 3) {
+      const [a, b, c] = [terrain[i], terrain[i + 1], terrain[i + 2]];
+      if (isInside(a) && isInside(b) && isInside(c)) {
+        terrain[count++] = a;
+        terrain[count++] = b;
+        terrain[count++] = c;
+      } else {
+        edge.push(a, b, c);
+      }
+    }
+    terrain.set(edge, count);
+    return count;
+  }
+
+  /**
    * Returns rings around the terrain as triangles between points, and a wall below the first
    * one. The points also contain the altitude of the terrain in the same direction.
    * `coordinates` are their positions on the image, from 0 to 1. Counterpart of
@@ -459,17 +482,33 @@
       return mix(skyColor(direction), color, clear * clear * clear);
     }`;
 
+  /**
+   * The surroundings are blurred, including the outlines of their mountains. For this, they are
+   * drawn on two small pictures first. One is behind the terrain, so its outline stays sharp. The
+   * other one is in front of it, and also contains the closest part of the terrain. Counterpart of
+   * src/blur.rs, which contains more explanations.
+   */
+  const LAYER = { width: 400, radius: [1.3, 7], opaque: 0.15, cut: 0.18 };
+
+  /** How much a point is blurred, from 0 to 1. `away` is relative to the border. */
+  const BLUR = `
+    uniform float border; // of the terrain
+    uniform bool isFront;
+    float blurAt(vec2 point) {
+      float away = length(point) / border;
+      if (!isFront) return clamp((away - 1.0) / 1.5, 0.02, 1.0);
+      float front = dot(normalize(point), -normalize(forward.xy));
+      return clamp((away - 0.85) / 0.5, 0.0, 1.0) * smoothstep(0.2, 0.5, front);
+    }`;
+
   const VERTEX_SHADER = `
     attribute vec3 point;
     uniform float radius, bottom, top;
     varying vec2 position; // on the texture, from 0 to 1
     varying float height; // from 0 at the bottom to 1 at the highest point
-    ${BLURRED_VARYINGS}
     ${PROJECTION}
     void main() {
-      vec3 visible = point;
-      gl_Position = project(visible);
-      ${BLURRED_POSITION}
+      gl_Position = project(point);
       position = 0.5 + vec2(point.x, -point.y) / (2.0 * radius);
       height = (point.z - bottom) / (top - bottom);
     }`;
@@ -478,11 +517,39 @@
     precision highp float;
     uniform sampler2D image;
     uniform bool isWall;
+    varying vec2 position;
+    varying float height;
+    void main() {
+      vec3 wall = mix(vec3(${WALL[0]}), vec3(${WALL[1]}), height) / 255.0;
+      gl_FragColor = vec4(isWall ? wall : texture2D(image, position).rgb, 1.0);
+    }`;
+
+  /** The outer part of the terrain, which turns into the surroundings. */
+  const EDGE_VERTEX_SHADER = `
+    attribute vec3 point;
+    uniform float radius;
+    varying vec2 position; // on the texture, from 0 to 1
+    varying float blur;
+    ${BLURRED_VARYINGS}
+    ${PROJECTION}
+    ${BLUR}
+    void main() {
+      vec3 visible = point;
+      gl_Position = project(visible);
+      ${BLURRED_POSITION}
+      position = 0.5 + vec2(point.x, -point.y) / (2.0 * radius);
+      blur = blurAt(point.xy);
+    }`;
+
+  const EDGE_FRAGMENT_SHADER = `
+    precision highp float;
+    uniform sampler2D image;
+    uniform bool isLayer;
     uniform float radius, overlap;
     // Where the terrain starts to turn into the surroundings, where it ends, and where they end.
     uniform vec3 distances;
     varying vec2 position;
-    varying float height;
+    varying float blur;
     ${BLURRED_COLOR}
     /** Counterpart of Surroundings::fade_at in src/surroundings.rs. */
     vec3 fade(vec3 color) {
@@ -494,8 +561,10 @@
       return mix(color, blurred, smoothstep(distances.x, distances.y, away));
     }
     void main() {
-      vec3 wall = mix(vec3(${WALL[0]}), vec3(${WALL[1]}), height) / 255.0;
-      gl_FragColor = vec4(isWall ? wall : fade(texture2D(image, position).rgb), 1.0);
+      vec3 color = texture2D(image, position).rgb;
+      // the layer in front of it already hides this part completely
+      if (!isLayer && blur > ${LAYER.cut}) discard;
+      gl_FragColor = vec4(fade(color), isLayer ? blur : 1.0);
     }`;
 
   const SKY_VERTEX_SHADER = `
@@ -504,26 +573,34 @@
     uniform vec2 extent;
     uniform float shift;
     varying vec3 direction;
+    varying vec2 place; // on the layer, from 0 to 1
     void main() {
       gl_Position = vec4(position, 1.0, 1.0); // behind everything else
+      place = 0.5 + 0.5 * position;
       direction = forward + position.x * extent.x * right + (position.y * extent.y + shift) * up;
     }`;
 
   const SKY_FRAGMENT_SHADER = `
     precision highp float;
+    uniform sampler2D layer; // the surroundings behind the terrain
+    uniform bool hasLayer;
     varying vec3 direction;
+    varying vec2 place;
     ${SKY_COLOR}
     void main() {
-      gl_FragColor = vec4(skyColor(direction), 1.0);
+      vec4 surroundings = hasLayer ? texture2D(layer, place) : vec4(0.0);
+      gl_FragColor = vec4(mix(skyColor(direction), vec3(0.0), surroundings.a) + surroundings.rgb, 1.0);
     }`;
 
   const SURROUNDINGS_VERTEX_SHADER = `
     attribute vec4 point; // the last value is the altitude of the terrain in this direction
     attribute vec2 coordinate;
-    uniform float radius, border; // of the terrain
+    uniform float radius; // of the terrain
     varying vec2 position; // on the image, from 0 to 1
+    varying float blur;
     ${BLURRED_VARYINGS}
     ${PROJECTION}
+    ${BLUR}
     /**
      * Mountains between the camera and the terrain are lowered, so they do not hide it.
      * Counterpart of View::visible_altitude in src/camera.rs.
@@ -540,15 +617,88 @@
       vec3 visible = vec3(point.xy, visibleAltitude());
       gl_Position = project(visible);
       position = coordinate;
+      blur = blurAt(point.xy);
       ${BLURRED_POSITION}
     }`;
 
   const SURROUNDINGS_FRAGMENT_SHADER = `
     precision highp float;
     varying vec2 position;
+    varying float blur;
     ${BLURRED_COLOR}
     void main() {
-      gl_FragColor = vec4(blurredColor(position), 1.0);
+      gl_FragColor = vec4(blurredColor(position), blur);
+    }`;
+
+  /** Draws a layer. */
+  const LAYER_VERTEX_SHADER = `
+    attribute vec2 position; // in the picture, from -1 to 1
+    varying vec2 place; // on the layer, from 0 to 1
+    void main() {
+      gl_Position = vec4(position, 0.0, 1.0);
+      place = 0.5 + 0.5 * position;
+    }`;
+
+  const LAYER_FRAGMENT_SHADER = `
+    precision highp float;
+    uniform sampler2D layer;
+    varying vec2 place;
+    void main() {
+      gl_FragColor = texture2D(layer, place);
+    }`;
+
+  /**
+   * The pixels that are averaged. Further away, not all of them are needed, so the others count
+   * more. Contains their position and how much they count.
+   */
+  const BLUR_SAMPLES = (() => {
+    const samples = [];
+    const reach = Math.ceil(LAYER.radius[1]);
+    for (let y = -reach; y <= reach; y++) {
+      for (let x = -reach; x <= reach; x++) {
+        const square = x * x + y * y;
+        if (square >= LAYER.radius[1] ** 2) continue;
+        if (square <= 5) samples.push([x, y, 1]);
+        else if (square <= 16) (x + y) % 2 === 0 && samples.push([x, y, 2]);
+        else if (x % 2 === 0 && y % 2 === 0) samples.push([x, y, 4]);
+      }
+    }
+    return samples;
+  })();
+
+  const BLUR_FRAGMENT_SHADER = `
+    precision highp float;
+    uniform sampler2D layer; // the last value is how much it is blurred, and 0 if there is nothing
+    uniform vec2 size; // in pixels
+    // much faster to compile than one line of code for each of them
+    uniform vec3 samples[${BLUR_SAMPLES.length}];
+    uniform bool isFront;
+    varying vec2 place;
+    float ownRadius;
+    vec4 sum = vec4(0.0);
+    float total = 0.0;
+    float radiusOf(float blur) {
+      return blur > 0.0
+        ? mix(${LAYER.radius[0].toFixed(2)}, ${LAYER.radius[1].toFixed(2)}, blur)
+        : ${LAYER.radius[1].toFixed(2)};
+    }
+    void add(vec2 offset, float count) {
+      vec4 color = texture2D(layer, place + offset / size);
+      float radius = radiusOf(color.a);
+      // what is further away does not cover what is in front of it
+      if (!isFront || color.a == 0.0) radius = min(radius, ownRadius);
+      float square = radius * radius;
+      float weight = count * max(1.0 - dot(offset, offset) / square, 0.0) / square;
+      float alpha = isFront
+        ? min(color.a / ${LAYER.opaque}, 1.0)
+        : (color.a > 0.0 ? 1.0 : 0.0);
+      sum += weight * alpha * vec4(color.rgb, 1.0);
+      total += weight;
+    }
+    void main() {
+      ownRadius = radiusOf(texture2D(layer, place).a);
+      for (int i = 0; i < ${BLUR_SAMPLES.length}; i++) add(samples[i].xy, samples[i].z);
+      gl_FragColor = sum / total;
     }`;
 
   /**
@@ -591,26 +741,35 @@
       gl_FragColor = vec4(strength * light, 1.0);
     }`;
 
-  /** Returns a program and the locations of its uniforms, or null if that is not possible. */
-  function createProgram(gl, vertexShader, fragmentShader) {
-    const program = gl.createProgram();
-    for (const [type, source] of [
-      [gl.VERTEX_SHADER, vertexShader],
-      [gl.FRAGMENT_SHADER, fragmentShader],
-    ]) {
-      const shader = gl.createShader(type);
-      gl.shaderSource(shader, source);
-      gl.compileShader(shader);
-      gl.attachShader(program, shader);
-    }
-    gl.linkProgram(program);
-    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) return null;
-    const uniforms = {};
-    for (let i = 0; i < gl.getProgramParameter(program, gl.ACTIVE_UNIFORMS); i++) {
-      const { name } = gl.getActiveUniform(program, i);
-      uniforms[name] = gl.getUniformLocation(program, name);
-    }
-    return { program, uniforms };
+  /**
+   * Returns programs and the locations of their uniforms, or null if that is not possible. Each
+   * one is given as a vertex and a fragment shader.
+   */
+  function createPrograms(gl, shaders) {
+    const programs = shaders.map(([vertexShader, fragmentShader]) => {
+      const program = gl.createProgram();
+      for (const [type, source] of [
+        [gl.VERTEX_SHADER, vertexShader],
+        [gl.FRAGMENT_SHADER, fragmentShader],
+      ]) {
+        const shader = gl.createShader(type);
+        gl.shaderSource(shader, source);
+        gl.compileShader(shader);
+        gl.attachShader(program, shader);
+      }
+      gl.linkProgram(program);
+      return program;
+    });
+    // The browser can prepare several of them at once, until it is asked for a result.
+    if (!programs.every((program) => gl.getProgramParameter(program, gl.LINK_STATUS))) return null;
+    return programs.map((program) => {
+      const uniforms = {};
+      for (let i = 0; i < gl.getProgramParameter(program, gl.ACTIVE_UNIFORMS); i++) {
+        const { name } = gl.getActiveUniform(program, i);
+        uniforms[name] = gl.getUniformLocation(program, name);
+      }
+      return { program, uniforms };
+    });
   }
 
   /** Draws a mountain on a canvas. Returns null if WebGL is not available. */
@@ -626,15 +785,20 @@
     // more than 65536 points
     if (!isVersion2 && !gl.getExtension("OES_element_index_uint")) return null;
 
-    const terrainProgram = createProgram(gl, VERTEX_SHADER, FRAGMENT_SHADER);
-    const skyProgram = createProgram(gl, SKY_VERTEX_SHADER, SKY_FRAGMENT_SHADER);
-    const surroundingsProgram = createProgram(
-      gl,
-      SURROUNDINGS_VERTEX_SHADER,
-      SURROUNDINGS_FRAGMENT_SHADER,
-    );
-    const flareProgram = createProgram(gl, FLARE_VERTEX_SHADER, FLARE_FRAGMENT_SHADER);
-    if (!terrainProgram || !skyProgram || !surroundingsProgram || !flareProgram) return null;
+    const programs = createPrograms(gl, [
+      [VERTEX_SHADER, FRAGMENT_SHADER],
+      [EDGE_VERTEX_SHADER, EDGE_FRAGMENT_SHADER],
+      [SURROUNDINGS_VERTEX_SHADER, SURROUNDINGS_FRAGMENT_SHADER],
+      [LAYER_VERTEX_SHADER, BLUR_FRAGMENT_SHADER],
+      [LAYER_VERTEX_SHADER, LAYER_FRAGMENT_SHADER],
+      [SKY_VERTEX_SHADER, SKY_FRAGMENT_SHADER],
+      [FLARE_VERTEX_SHADER, FLARE_FRAGMENT_SHADER],
+    ]);
+    if (!programs) return null;
+    const [
+      terrainProgram, edgeProgram, surroundingsProgram, blurProgram, layerProgram, skyProgram,
+      flareProgram,
+    ] = programs;
     gl.enable(gl.DEPTH_TEST);
     gl.depthFunc(gl.LEQUAL); // the sky is as far away as possible
     gl.enable(gl.CULL_FACE); // what is seen from behind is always hidden
@@ -648,14 +812,51 @@
       return buffer;
     }
 
-    function createTexture(image) {
+    /** Without an image, it is empty and has the given size. */
+    function createTexture(image, width, height) {
       const texture = gl.createTexture();
       gl.bindTexture(gl.TEXTURE_2D, texture);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, image);
+      if (image) {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, image);
+      } else {
+        const { TEXTURE_2D, RGBA, UNSIGNED_BYTE } = gl;
+        gl.texImage2D(TEXTURE_2D, 0, RGBA, width, height, 0, RGBA, UNSIGNED_BYTE, null);
+      }
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
       return texture;
+    }
+
+    /**
+     * Creates the pictures for the surroundings: one without and two with blur. The first one is
+     * used for both layers.
+     */
+    function createLayers(width, height) {
+      const [sharp, back, front] = [gl.NEAREST, gl.LINEAR, gl.LINEAR].map((filter) => {
+        const texture = createTexture(null, width, height);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+        const framebuffer = gl.createFramebuffer();
+        gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
+        const { COLOR_ATTACHMENT0, TEXTURE_2D } = gl;
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, COLOR_ATTACHMENT0, TEXTURE_2D, texture, 0);
+        return { texture, framebuffer };
+      });
+      const depth = gl.createRenderbuffer();
+      gl.bindRenderbuffer(gl.RENDERBUFFER, depth);
+      gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT16, width, height);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, sharp.framebuffer);
+      gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depth);
+      return { width, height, sharp, back, front, depth };
+    }
+
+    function deleteLayers({ sharp, back, front, depth }) {
+      for (const { texture, framebuffer } of [sharp, back, front]) {
+        gl.deleteTexture(texture);
+        gl.deleteFramebuffer(framebuffer);
+      }
+      gl.deleteRenderbuffer(depth);
     }
 
     function uploadSurroundings({ radius, fade, overlap, points, coordinates, triangles, image }) {
@@ -724,21 +925,86 @@
     let uploads = [];
     /** Older decks do not contain any. */
     let surroundings = null;
+    let layers = null;
+    const blurSamples = new Float32Array(BLUR_SAMPLES.flat());
     let sun = null;
     /** The heights, to find out if the sun is hidden. */
     let ground = null;
 
+    /** Selects a program that covers the whole picture. */
+    function useEverywhere(selected) {
+      gl.useProgram(selected.program);
+      gl.disableVertexAttribArray(0);
+      gl.disableVertexAttribArray(1);
+      setAttribute(selected, "position", everything, 2);
+      return selected.uniforms;
+    }
+
+    /** Draws the outer part of the terrain, either on a layer or on the picture. */
+    function drawEdge(camera, axes, isLayer) {
+      use(edgeProgram, camera, axes);
+      const { uniforms } = edgeProgram;
+      gl.uniform3fv(uniforms.distances, surroundings.distances);
+      gl.uniform1f(uniforms.overlap, surroundings.overlap);
+      gl.uniform1f(uniforms.border, surroundings.border);
+      gl.uniform3fv(uniforms.sun, sun);
+      gl.uniform1i(uniforms.isFront, 1);
+      gl.uniform1i(uniforms.isLayer, isLayer ? 1 : 0);
+      gl.uniform1i(uniforms.blurredImage, 1);
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, surroundings.texture);
+      gl.activeTexture(gl.TEXTURE0);
+      for (const { patch, points, triangles, texture } of uploads) {
+        gl.uniform1f(uniforms.radius, patch.radius);
+        gl.bindTexture(gl.TEXTURE_2D, texture);
+        setAttribute(edgeProgram, "point", points, 3);
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, triangles);
+        // The wall fills small gaps between the terrain and its surroundings. They are not
+        // visible if it has the colors of the terrain above it.
+        const count = patch.terrain.length - patch.innerCount + patch.wall.length;
+        gl.drawElements(gl.TRIANGLES, count, gl.UNSIGNED_INT, 4 * patch.innerCount);
+      }
+    }
+
+    /** Draws the surroundings on the layer behind the terrain or in front of it. */
+    function drawLayer(camera, axes, isFront) {
+      const { width, height, sharp, back, front } = layers;
+      gl.bindFramebuffer(gl.FRAMEBUFFER, sharp.framebuffer);
+      gl.viewport(0, 0, width, height);
+      gl.clearColor(0, 0, 0, 0);
+      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+      if (isFront) drawEdge(camera, axes, true);
+      use(surroundingsProgram, camera, axes);
+      const { uniforms } = surroundingsProgram;
+      gl.uniform1f(uniforms.radius, uploads[0].patch.radius);
+      gl.uniform1f(uniforms.border, surroundings.border);
+      gl.uniform1i(uniforms.isFront, isFront ? 1 : 0);
+      gl.uniform3fv(uniforms.sun, sun);
+      gl.bindTexture(gl.TEXTURE_2D, surroundings.texture);
+      setAttribute(surroundingsProgram, "point", surroundings.points, 4);
+      setAttribute(surroundingsProgram, "coordinate", surroundings.coordinates, 2);
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, surroundings.triangles);
+      gl.drawElements(gl.TRIANGLES, surroundings.count, gl.UNSIGNED_INT, 0);
+
+      gl.bindFramebuffer(gl.FRAMEBUFFER, (isFront ? front : back).framebuffer);
+      gl.disable(gl.DEPTH_TEST);
+      const blurUniforms = useEverywhere(blurProgram);
+      gl.uniform2f(blurUniforms.size, width, height);
+      gl.uniform3fv(blurUniforms["samples[0]"], blurSamples);
+      gl.uniform1i(blurUniforms.isFront, isFront ? 1 : 0);
+      gl.bindTexture(gl.TEXTURE_2D, sharp.texture);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      gl.enable(gl.DEPTH_TEST);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    }
+
     function drawFlare(camera, axes) {
       const flare = findFlare(ground, camera, axes, sun);
       if (!flare) return;
-      const { program, uniforms } = flareProgram;
-      gl.useProgram(program);
-      gl.disableVertexAttribArray(0);
-      gl.disableVertexAttribArray(1);
+      const uniforms = useEverywhere(flareProgram);
       gl.uniform2fv(uniforms.sunPlace, flare.place);
       gl.uniform1f(uniforms.strength, flare.strength);
       gl.uniform1f(uniforms.aspect, canvas.width / canvas.height);
-      setAttribute(flareProgram, "position", everything, 2);
       gl.disable(gl.DEPTH_TEST);
       gl.enable(gl.BLEND);
       gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_COLOR); // bright colors do not get much brighter
@@ -764,19 +1030,21 @@
         ground = mountain.ground;
       },
       draw(camera, heading) {
+        const axes = cameraAxes(heading, camera.elevation);
+        if (surroundings) {
+          const height = Math.round((LAYER.width * canvas.height) / canvas.width);
+          if (layers && layers.height !== height) {
+            deleteLayers(layers);
+            layers = null;
+          }
+          layers = layers || createLayers(LAYER.width, height);
+          drawLayer(camera, axes, false);
+          drawLayer(camera, axes, true);
+        }
         gl.viewport(0, 0, canvas.width, canvas.height);
         gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-        const axes = cameraAxes(heading, camera.elevation);
         use(terrainProgram, camera, axes);
         const { uniforms } = terrainProgram;
-        // without surroundings, the terrain never reaches the distance at which they start
-        gl.uniform3fv(uniforms.distances, surroundings ? surroundings.distances : [1e8, 2e8, 4e8]);
-        gl.uniform1f(uniforms.overlap, surroundings ? surroundings.overlap : 0);
-        gl.uniform3fv(uniforms.sun, sun);
-        gl.uniform1i(uniforms.blurredImage, 1);
-        gl.activeTexture(gl.TEXTURE1);
-        gl.bindTexture(gl.TEXTURE_2D, surroundings ? surroundings.texture : null);
-        gl.activeTexture(gl.TEXTURE0);
         for (const { patch, points, triangles, texture } of uploads) {
           gl.uniform1f(uniforms.radius, patch.radius);
           gl.uniform1f(uniforms.bottom, patch.bottom);
@@ -784,31 +1052,33 @@
           gl.bindTexture(gl.TEXTURE_2D, texture);
           setAttribute(terrainProgram, "point", points, 3);
           gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, triangles);
-          const { terrain, wall } = patch;
+          const { terrain, wall, innerCount } = patch;
           gl.uniform1i(uniforms.isWall, 0);
-          gl.drawElements(gl.TRIANGLES, terrain.length, gl.UNSIGNED_INT, 0);
-          // With surroundings, it only fills small gaps between them and the terrain. They are
-          // not visible if it has the colors of the terrain above it.
-          gl.uniform1i(uniforms.isWall, surroundings ? 0 : 1);
-          gl.drawElements(gl.TRIANGLES, wall.length, gl.UNSIGNED_INT, terrain.byteLength);
+          gl.drawElements(gl.TRIANGLES, innerCount, gl.UNSIGNED_INT, 0);
+          if (!surroundings) {
+            gl.uniform1i(uniforms.isWall, 1);
+            gl.drawElements(gl.TRIANGLES, wall.length, gl.UNSIGNED_INT, terrain.byteLength);
+          }
         }
+        if (surroundings) drawEdge(camera, axes, false);
 
-        // these come last, so nothing has to be drawn where they are hidden
-        if (surroundings) {
-          use(surroundingsProgram, camera, axes);
-          gl.uniform1f(surroundingsProgram.uniforms.radius, uploads[0].patch.radius);
-          gl.uniform1f(surroundingsProgram.uniforms.border, surroundings.border);
-          gl.uniform3fv(surroundingsProgram.uniforms.sun, sun);
-          gl.bindTexture(gl.TEXTURE_2D, surroundings.texture);
-          setAttribute(surroundingsProgram, "point", surroundings.points, 4);
-          setAttribute(surroundingsProgram, "coordinate", surroundings.coordinates, 2);
-          gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, surroundings.triangles);
-          gl.drawElements(gl.TRIANGLES, surroundings.count, gl.UNSIGNED_INT, 0);
-        }
+        // this comes last, so nothing has to be drawn where it is hidden
         use(skyProgram, camera, axes);
         gl.uniform3fv(skyProgram.uniforms.sun, sun);
+        gl.uniform1i(skyProgram.uniforms.hasLayer, surroundings ? 1 : 0);
+        gl.bindTexture(gl.TEXTURE_2D, surroundings ? layers.back.texture : null);
         setAttribute(skyProgram, "position", everything, 2);
         gl.drawArrays(gl.TRIANGLES, 0, 3);
+        if (surroundings) {
+          useEverywhere(layerProgram);
+          gl.bindTexture(gl.TEXTURE_2D, layers.front.texture);
+          gl.disable(gl.DEPTH_TEST);
+          gl.enable(gl.BLEND);
+          gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+          gl.drawArrays(gl.TRIANGLES, 0, 3);
+          gl.disable(gl.BLEND);
+          gl.enable(gl.DEPTH_TEST);
+        }
         drawFlare(camera, axes);
       },
     };
@@ -1486,6 +1756,8 @@
         return {
           ...mesh,
           outline: findOutline(mesh, patch.radius),
+          // the part that does not turn into the surroundings
+          innerCount: moveEdge(mesh, scene.surroundings ? scene.surroundings.fade : Infinity),
           radius: patch.radius,
           image: await loadImage(patch.texture),
         };

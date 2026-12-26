@@ -12,6 +12,7 @@
 //! 5. [anki]: put everything in a deck
 
 pub mod anki;
+pub mod blur;
 pub mod camera;
 pub mod compass;
 mod download;

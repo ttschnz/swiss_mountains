@@ -6,6 +6,7 @@
 
 use std::ops::Range;
 
+use crate::blur::{self, Layer, Side};
 use crate::camera::View;
 use crate::compass;
 use crate::mesh::Mesh;
@@ -49,63 +50,142 @@ struct Vertex {
 
 /// The visible surface for each sample.
 struct Canvas {
+    /// In samples.
     width: usize,
     height: usize,
+    /// The number of samples per pixel.
+    samples: [usize; 2],
     /// 0 is infinitely far away. Negative values belong to the surroundings.
     nearness: Vec<f32>,
     position: Vec<[u16; 2]>,
 }
 
+/// A triangle and the positions of its corners on the image.
+type Corners = [([f32; 3], ImagePosition); 3];
+
 /// Returns the RGB values of a picture.
 pub fn render(scene: &Scene, view: &View, width: usize, height: usize) -> Vec<u8> {
-    let samples = width * SAMPLES[0] * height * SAMPLES[1];
-    let mut canvas = Canvas {
-        width: width * SAMPLES[0],
-        height: height * SAMPLES[1],
-        nearness: vec![0.0; samples],
-        position: vec![[0; 2]; samples],
-    };
-    let mesh = scene.mesh;
-    let size = [canvas.width as f32, canvas.height as f32];
-    let vertex = |point: [f32; 3]| {
-        // becomes NaN where there is no data, but there are no triangles either
-        let [x, y, distance] = view.project(point);
-        Vertex {
-            x: (1.0 + x) / 2.0 * size[0],
-            y: (1.0 - y) / 2.0 * size[1],
-            nearness: 1.0 / distance,
-        }
-    };
-
-    let vertices: Vec<Vertex> = mesh.points.iter().copied().map(vertex).collect();
-    // The wall has the colors of the terrain above it, as it only fills small gaps between the
-    // terrain and its surroundings.
-    for corners in mesh.terrain.iter().chain(&mesh.wall) {
-        let corners = corners.map(|index| {
+    let Scene {
+        mesh, surroundings, ..
+    } = scene;
+    // becomes NaN where there is no data, but there are no triangles either
+    let points: Vec<[f32; 3]> = mesh.points.iter().map(|p| view.project(*p)).collect();
+    let project = |corners: &[u32; 3]| {
+        corners.map(|index| {
             let [x, y, _] = mesh.points[index as usize];
             let position = [x, -y].map(|value| 0.5 + value / (2.0 * mesh.radius));
-            (vertices[index as usize], position)
-        });
-        canvas.triangle(corners, false);
+            (points[index as usize], position)
+        })
+    };
+    // The outer part of the terrain turns into the surroundings. The wall has the colors of the
+    // terrain above it, as it only fills small gaps between them.
+    let reaches_edge = |corners: &&[u32; 3]| {
+        corners.iter().any(|index| {
+            let [x, y, _] = mesh.points[*index as usize];
+            x * x + y * y > surroundings.fade * surroundings.fade
+        })
+    };
+    let blur_at = |index: u32| {
+        let [x, y, _] = mesh.points[index as usize];
+        Side::Front.blur_at(view, [x, y], mesh.border)
+    };
+
+    let mut canvas = Canvas::new(width, height, SAMPLES);
+    let mut edge = vec![];
+    for corners in mesh.terrain.iter().chain(&mesh.wall) {
+        let projected = project(corners);
+        if reaches_edge(&corners) {
+            if corners.iter().any(|index| blur_at(*index) > 0.0) {
+                edge.push(projected);
+            }
+            // the layer in front of it already hides this part completely
+            if blur_at(corners[0]) > blur::CUT {
+                continue;
+            }
+        }
+        canvas.triangle(projected, false);
     }
+
     // nothing is visible that is closer than this, and what is behind the camera has no position
     let closest = 0.2 * mesh.radius;
-    for corners in scene.surroundings.triangles(view) {
-        let corners = corners.map(|(point, position)| (vertex(point), position));
-        if corners
-            .iter()
-            .all(|(vertex, _)| (0.0..1.0 / closest).contains(&vertex.nearness))
-        {
-            canvas.triangle(corners, true);
+    let rings: Vec<Corners> = surroundings
+        .triangles(view)
+        .map(|corners| corners.map(|(point, position)| (view.project(point), position)))
+        .filter(|corners| corners.iter().all(|([_, _, depth], _)| *depth > closest))
+        .collect();
+    let layer_height = (blur::WIDTH * height) as f32 / width as f32;
+    let [back, front] = [Side::Back, Side::Front].map(|side| {
+        let mut canvas = Canvas::new(blur::WIDTH, layer_height.round() as usize, [1, 1]);
+        if side == Side::Front {
+            for corners in &edge {
+                canvas.triangle(*corners, false);
+            }
         }
-    }
-    let mut pixels = canvas.resolve(scene, view);
+        for corners in &rings {
+            canvas.triangle(*corners, true);
+        }
+        canvas.layer(scene, view, side).blur(side)
+    });
+
+    let mut pixels = canvas.resolve(scene, view, &back, &front);
     compass::draw(&mut pixels, width, view);
     pixels
 }
 
+/// The color of the terrain, which can already be blurred. All colors have 16 fractional bits.
+fn terrain_color(scene: &Scene, position: [u16; 2], nearness: f32, sky: [f32; 3]) -> [u32; 3] {
+    let Scene {
+        patch,
+        surroundings,
+        ..
+    } = scene;
+    let color = image_color(&patch.texture, [patch.texture_size; 2], position);
+    let [x, y] = terrain_point(scene, position);
+    let Some((share, position)) = surroundings.fade_at(x, y) else {
+        return color;
+    };
+    let position = position.map(|value| (value * 65536.0) as u16);
+    let blurred = blurred_color(scene, position, nearness, sky);
+    [0, 1, 2].map(|i| (color[i] as f32 + share * (blurred[i] - color[i] as f32)) as u32)
+}
+
+/// The color of the surroundings at a position on their image.
+fn blurred_color(scene: &Scene, position: [u16; 2], nearness: f32, sky: [f32; 3]) -> [f32; 3] {
+    let image = &scene.surroundings.image;
+    let color = image_color(image, surroundings::IMAGE_SIZE, position);
+    let haze = sky::haze(1.0 / (nearness * scene.mesh.radius));
+    [0, 1, 2].map(|i| color[i] as f32 + haze * (sky[i] - color[i] as f32))
+}
+
+/// Where the terrain has this position on its image.
+fn terrain_point(scene: &Scene, position: [u16; 2]) -> [f32; 2] {
+    let [x, y] = position.map(|value| (f32::from(value) / 32768.0 - 1.0) * scene.mesh.radius);
+    [x, -y]
+}
+
 impl Canvas {
-    fn triangle(&mut self, corners: [(Vertex, ImagePosition); 3], is_surroundings: bool) {
+    fn new(width: usize, height: usize, samples: [usize; 2]) -> Self {
+        let [width, height] = [width * samples[0], height * samples[1]];
+        Self {
+            width,
+            height,
+            samples,
+            nearness: vec![0.0; width * height],
+            position: vec![[0; 2]; width * height],
+        }
+    }
+
+    /// Draws a triangle whose corners were projected by the view.
+    fn triangle(&mut self, corners: Corners, is_surroundings: bool) {
+        let size = [self.width as f32, self.height as f32];
+        let corners = corners.map(|([x, y, distance], position)| {
+            let vertex = Vertex {
+                x: (1.0 + x) / 2.0 * size[0],
+                y: (1.0 - y) / 2.0 * size[1],
+                nearness: 1.0 / distance,
+            };
+            (vertex, position)
+        });
         let [(a, a_position), (b, b_position), (c, c_position)] = corners;
         // Twice the area of the triangle. It is negative if the corners are in counterclockwise
         // order, as y points down. Otherwise, one would see it from behind.
@@ -163,84 +243,106 @@ impl Canvas {
         }
     }
 
-    /// Looks up the colors and averages the samples of each pixel.
-    fn resolve(&self, scene: &Scene, view: &View) -> Vec<u8> {
-        const COUNT: u32 = (SAMPLES[0] * SAMPLES[1]) as u32;
-        let Scene {
-            patch,
-            surroundings,
-            ..
-        } = scene;
-        let texture_size = [patch.texture_size; 2];
-        let mut pixels = Vec::with_capacity(self.width * self.height / COUNT as usize * 3);
+    /// Looks up the colors of a layer. The last value is how much it is blurred.
+    fn layer(&self, scene: &Scene, view: &View, side: Side) -> Layer {
+        let mut pixels = Vec::with_capacity(self.width * self.height);
+        for row in 0..self.height {
+            let sky = self.sky(scene.sky, view, row);
+            for column in 0..self.width {
+                let index = row * self.width + column;
+                let (position, nearness) = (self.position[index], self.nearness[index]);
+                if nearness == 0.0 {
+                    pixels.push([0.0; 4]);
+                    continue;
+                }
+                let is_terrain = nearness > 0.0;
+                let point = match is_terrain {
+                    true => terrain_point(scene, position),
+                    false => {
+                        let position = position.map(|value| f32::from(value) / 65536.0);
+                        scene.surroundings.point_at(position)
+                    }
+                };
+                let blur = side.blur_at(view, point, scene.mesh.border);
+                if blur == 0.0 {
+                    pixels.push([0.0; 4]);
+                    continue;
+                }
+                let sky = self.sky_at(&sky, column);
+                let [red, green, blue] = match is_terrain {
+                    true => terrain_color(scene, position, nearness, sky).map(|value| value as f32),
+                    false => blurred_color(scene, position, -nearness, sky),
+                }
+                .map(|value| value / 65536.0);
+                pixels.push([red, green, blue, blur]);
+            }
+        }
+        let height = self.height;
+        Layer { height, pixels }
+    }
+
+    /// Looks up the colors and averages the samples of each pixel. The layers are behind the
+    /// terrain and in front of it.
+    fn resolve(&self, scene: &Scene, view: &View, back: &Layer, front: &Layer) -> Vec<u8> {
+        const COUNT: usize = SAMPLES[0] * SAMPLES[1];
+        let mut pixels = Vec::with_capacity(self.width * self.height / COUNT * 3);
         for row in (0..self.height).step_by(SAMPLES[1]) {
             let sky = self.sky(scene.sky, view, row);
+            let y = (row as f32 + SAMPLES[1] as f32 / 2.0) / self.height as f32;
             for column in (0..self.width).step_by(SAMPLES[0]) {
-                const STEP: usize = SAMPLES[0] * SKY_STEP;
-                let [a, b] = [0, 1].map(|offset| sky[column / STEP + offset]);
-                let share = (column % STEP) as f32 / STEP as f32;
-                let sky = [0, 1, 2].map(|i| (a[i] + share * (b[i] - a[i])) * 65536.0);
-                // the color of the surroundings at a position on their image
-                let blurred_color = |position: [u16; 2], nearness: f32| {
-                    let color =
-                        image_color(&surroundings.image, surroundings::IMAGE_SIZE, position);
-                    let haze = sky::haze(1.0 / (nearness * scene.mesh.radius));
-                    [0, 1, 2].map(|i| color[i] as f32 + haze * (sky[i] - color[i] as f32))
-                };
-                let mut sum = [COUNT << 15; 3]; // rounds to the nearest value
-                let mut rest = COUNT;
-                let mut blurred = None;
-                let mut blurred_count = 0;
-                for y in 0..SAMPLES[1] {
-                    let start = (row + y) * self.width + column;
-                    for index in start..start + SAMPLES[0] {
-                        if self.nearness[index] > 0.0 {
-                            let position = self.position[index];
-                            let mut color = image_color(&patch.texture, texture_size, position);
-                            let [x, y] = position.map(|value| {
-                                (f32::from(value) / 32768.0 - 1.0) * scene.mesh.radius
-                            });
-                            if let Some((share, position)) = surroundings.fade_at(x, -y) {
-                                let position = position.map(|value| (value * 65536.0) as u16);
-                                let blurred = blurred_color(position, self.nearness[index]);
-                                color = [0, 1, 2].map(|i| {
-                                    let color = color[i] as f32;
-                                    (color + share * (blurred[i] - color)) as u32
-                                });
+                let x = (column as f32 + SAMPLES[0] as f32 / 2.0) / self.width as f32;
+                let front = front.get(x, y);
+                let mut color = [0.0; 3];
+                // the layer is opaque in a large part of the picture
+                if front[3] < 0.999 {
+                    let sky = self.sky_at(&sky, column);
+                    let mut sum = [0; 3];
+                    let mut rest = COUNT;
+                    for y in 0..SAMPLES[1] {
+                        let start = (row + y) * self.width + column;
+                        for index in start..start + SAMPLES[0] {
+                            let nearness = self.nearness[index];
+                            if nearness > 0.0 {
+                                let color =
+                                    terrain_color(scene, self.position[index], nearness, sky);
+                                sum = [0, 1, 2].map(|channel| sum[channel] + color[channel]);
+                                rest -= 1;
                             }
-                            sum = [0, 1, 2].map(|channel| sum[channel] + color[channel]);
-                            rest -= 1;
-                        } else if self.nearness[index] < 0.0 {
-                            blurred = Some(index);
-                            blurred_count += 1;
                         }
                     }
-                }
-                if rest > 0 {
-                    if let Some(index) = blurred {
-                        // the surroundings are so blurred that one sample is enough
-                        let color = blurred_color(self.position[index], -self.nearness[index]);
-                        for i in 0..3 {
-                            sum[i] += blurred_count * color[i] as u32;
-                        }
-                        rest -= blurred_count;
+                    color = sum.map(|value| value as f32 / (COUNT << 16) as f32);
+                    if rest > 0 {
+                        let back = back.get(x, y);
+                        let share = rest as f32 / COUNT as f32;
+                        color = [0, 1, 2].map(|i| {
+                            let sky = sky[i] / 65536.0;
+                            color[i] + share * (back[i] + (1.0 - back[3]) * sky)
+                        });
                     }
-                    sum = [0, 1, 2].map(|i| sum[i] + rest * sky[i] as u32);
                 }
-                pixels.extend(sum.map(|value| (value / (COUNT << 16)) as u8));
+                let color = [0, 1, 2].map(|i| front[i] + (1.0 - front[3]) * color[i]);
+                pixels.extend(color.map(|value| (value + 0.5) as u8));
             }
         }
         pixels
     }
 
+    /// The color of the sky at a sample, with 16 fractional bits.
+    fn sky_at(&self, row: &[[f32; 3]], column: usize) -> [f32; 3] {
+        let step = self.samples[0] * SKY_STEP;
+        let [a, b] = [0, 1].map(|offset| row[column / step + offset]);
+        let share = (column % step) as f32 / step as f32;
+        [0, 1, 2].map(|i| (a[i] + share * (b[i] - a[i])) * 65536.0)
+    }
+
     /// The colors of the sky in a row of pixels from 0 to 255, see [SKY_STEP].
     fn sky(&self, sky: &Sky, view: &View, row: usize) -> Vec<[f32; 3]> {
-        const STEP: usize = SAMPLES[0] * SKY_STEP;
-        let y = 1.0 - (2 * row + SAMPLES[1]) as f32 / self.height as f32;
-        (0..self.width + STEP)
-            .step_by(STEP)
+        let step = self.samples[0] * SKY_STEP;
+        let y = 1.0 - (2 * row + self.samples[1]) as f32 / self.height as f32;
+        (0..self.width + step)
+            .step_by(step)
             .map(|column| {
-                let x = (2 * column + SAMPLES[0]) as f32 / self.width as f32 - 1.0;
+                let x = (2 * column + self.samples[0]) as f32 / self.width as f32 - 1.0;
                 sky.color(view.direction(x, y)).map(|value| value * 255.0)
             })
             .collect()

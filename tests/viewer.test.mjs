@@ -300,7 +300,7 @@ test("the terrain is shown and continues to turn on the answer", options, async 
   await waitFor(run, "isLive()");
   const turned = difference(await run("state.heading"), start);
   assert.ok(turned > 10 && turned < 60, `turned by ${turned}`);
-  assert.equal(await run("state.textures"), 2);
+  assert.equal(await run("state.textures"), 5);
 });
 
 test("the first frame looks like the picture", options, async () => {
@@ -493,7 +493,7 @@ test("quickly changing cards does not leave anything behind", options, async () 
   }
   await waitFor(run, "isLive()");
   const { programs, buffers, textures } = await run("state");
-  assert.deepEqual({ programs, buffers, textures }, { programs: 4, buffers: 6, textures: 2 });
+  assert.deepEqual({ programs, buffers, textures }, { programs: 7, buffers: 6, textures: 5 });
 });
 
 test("nothing is drawn while there are other cards", options, async () => {
