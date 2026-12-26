@@ -188,6 +188,13 @@ mod test {
     }
 
     #[test]
+    #[ignore = "creates a file for tests/viewer.test.mjs"]
+    fn write_scene_for_browser_test() {
+        let path = format!("{}/tests/data/scene.js", env!("CARGO_MANIFEST_DIR"));
+        std::fs::write(path, scene(&patch(40), 50.0).unwrap()).unwrap();
+    }
+
+    #[test]
     fn script_does_not_interfere_with_anki_templates() {
         // these would be interpreted as fields if the script is ever put in a template
         assert!(!SCRIPT.contains("{{") && !SCRIPT.contains("}}"));
