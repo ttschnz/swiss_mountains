@@ -37,11 +37,11 @@ impl Side {
     pub fn blur_at(self, view: &View, [x, y]: [f32; 2], border: f32) -> f32 {
         let away = x.hypot(y) / border;
         match self {
-            Side::Back => ((away - 1.0) / 1.5).clamp(0.02, 1.0),
+            Side::Back => ((away - 1.36) / 2.0).clamp(0.02, 1.0),
             Side::Front => {
                 // Seen from the camera, everything in front of the terrain has more than 0.5.
                 let t = ((view.front([x, y]) - 0.2) / 0.3).clamp(0.0, 1.0);
-                ((away - 0.85) / 0.5).clamp(0.0, 1.0) * t * t * (3.0 - 2.0 * t)
+                ((away - 0.85) / 0.88).clamp(0.0, 1.0) * t * t * (3.0 - 2.0 * t)
             }
         }
     }

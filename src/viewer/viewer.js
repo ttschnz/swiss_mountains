@@ -479,7 +479,7 @@
     vec3 blurredColor(vec2 position) {
       float clear = 1.0 - clamp(haze, 0.0, 1.0);
       vec3 color = texture2D(blurredImage, position).rgb;
-      return mix(skyColor(direction), color, clear * clear * clear);
+      return mix(skyColor(direction), color, pow(clear, 1.1));
     }`;
 
   /**
@@ -496,9 +496,9 @@
     uniform bool isFront;
     float blurAt(vec2 point) {
       float away = length(point) / border;
-      if (!isFront) return clamp((away - 1.0) / 1.5, 0.02, 1.0);
+      if (!isFront) return clamp((away - 1.36) / 2.0, 0.02, 1.0);
       float front = dot(normalize(point), -normalize(forward.xy));
-      return clamp((away - 0.85) / 0.5, 0.0, 1.0) * smoothstep(0.2, 0.5, front);
+      return clamp((away - 0.85) / 0.88, 0.0, 1.0) * smoothstep(0.2, 0.5, front);
     }`;
 
   const VERTEX_SHADER = `
@@ -707,12 +707,12 @@
    * relative to half of the width, and the colors are added to the picture.
    */
   const FLARE = [
-    { place: 0.5, size: 0.045, color: [0.12, 0.09, 0.04] },
-    { place: 0.2, size: 0.02, color: [0.12, 0.14, 0.1] },
-    { place: -0.3, size: 0.06, color: [0.04, 0.09, 0.06] },
-    { place: -0.55, size: 0.03, color: [0.13, 0.09, 0.05] },
-    { place: -0.85, size: 0.13, color: [0.04, 0.06, 0.1] },
-    { place: -1.25, size: 0.2, color: [0.07, 0.04, 0.08] },
+    { place: 0.5, size: 0.045, color: [0.234, 0.175, 0.078] },
+    { place: 0.2, size: 0.02, color: [0.234, 0.273, 0.195] },
+    { place: -0.3, size: 0.06, color: [0.078, 0.175, 0.117] },
+    { place: -0.55, size: 0.03, color: [0.254, 0.175, 0.098] },
+    { place: -0.85, size: 0.13, color: [0.078, 0.117, 0.195] },
+    { place: -1.25, size: 0.2, color: [0.137, 0.078, 0.156] },
   ];
 
   const FLARE_VERTEX_SHADER = `
@@ -732,7 +732,7 @@
     float disc(float center, float size) {
       vec2 offset = place - center * sunPlace;
       float away = length(vec2(offset.x, offset.y / aspect)) / size;
-      return (0.5 + 0.5 * away * away) * (1.0 - smoothstep(0.85, 1.0, away));
+      return (0.4 + 0.6 * away * away) * (1.0 - smoothstep(0.85, 1.0, away));
     }
     void main() {
       vec3 light = vec3(0.0);

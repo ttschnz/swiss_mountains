@@ -74,7 +74,7 @@ impl Sky {
 /// the radius of the terrain.
 pub fn haze(distance: f32) -> f32 {
     let [start, end] = HAZE_RANGE;
-    1.0 - (1.0 - ((distance - start) / (end - start)).clamp(0.0, 1.0)).powi(3)
+    1.0 - (1.0 - ((distance - start) / (end - start)).clamp(0.0, 1.0)).powf(1.1)
 }
 
 #[cfg(test)]
