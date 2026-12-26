@@ -188,12 +188,22 @@ impl Cli {
     }
 
     fn settings(&self) -> Result<Settings> {
+        // this is the maximum of WebP
+        let size = 1..=16383;
         ensure!(
-            self.width > 0 && self.height > 0,
-            "pictures can not be empty"
+            size.contains(&self.width) && size.contains(&self.height),
+            "the size of pictures has to be between 1 and 16383"
         );
-        ensure!(self.sampling >= 10, "at least 10 points are necessary");
-        ensure!(self.texture > 0, "the aerial image can not be empty");
+        // there is a value every 2 m, and at least 4 km are shown
+        ensure!(
+            (10..=2000).contains(&self.sampling),
+            "the number of points has to be between 10 and 2000"
+        );
+        // some phones do not support larger ones
+        ensure!(
+            (1..=4096).contains(&self.texture),
+            "the size of the aerial image has to be between 1 and 4096"
+        );
         ensure!(self.frames > 0, "an animation needs at least one picture");
         ensure!(
             (0.1..=3600.0).contains(&self.seconds),
@@ -416,7 +426,10 @@ mod test {
         assert_eq!(settings("-f webp").unwrap().format, Format::Webp);
         assert!(settings("--frames 0").is_err());
         assert!(settings("--width 0").is_err());
+        assert!(settings("--height 20000").is_err());
         assert!(settings("--sampling 1").is_err());
+        assert!(settings("--sampling 5000").is_err());
+        assert!(settings("--texture 8k").is_err());
         assert!(settings("--seconds nan").is_err());
     }
 }

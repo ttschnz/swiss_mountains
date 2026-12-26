@@ -371,24 +371,57 @@ mod test {
         assert_eq!(color(70, 70), [200, 0, 50], "south-east");
     }
 
+    /// A tile at the border of the country: there is data for it and its neighbours to the
+    /// east and west, but not for the ones to the south.
+    fn border_tile() -> Tile {
+        let is_covered = |e, n| {
+            Dataset::SwissAlti3d.covers(Tile { e, n }) && Dataset::SwissImage.covers(Tile { e, n })
+        };
+        let row = |e: i32, n: i32| [e - 1, e, e + 1].map(|e| is_covered(e, n));
+        (1070..1300)
+            .flat_map(|n| (2480..2840).map(move |e| (e, n)))
+            .find(|(e, n)| row(*e, *n) == [true; 3] && row(*e, n - 1) == [false; 3])
+            .map(|(e, n)| Tile { e, n })
+            .unwrap()
+    }
+
     #[test]
-    fn missing_tiles_leave_holes() {
+    fn terrain_ends_where_there_is_no_data() {
+        let Tile { e, n } = border_tile();
+        let area = Area {
+            easting: e * 1000 + 500,
+            northing: n * 1000 + 300,
+            radius: 700,
+        };
+        let covered = area.tiles(RESOLUTION.grid).into_iter();
+        let covered = covered.filter(|tile| Dataset::SwissAlti3d.covers(*tile));
         let directory = tempfile::tempdir().unwrap();
-        let north = tiles().into_iter().filter(|tile| tile.n >= 1170);
-        let store = synthetic::store(directory.path(), north, slope, quadrants);
-        let patch = Patch::load(&store, AREA, RESOLUTION).unwrap();
-        // the tile border is 600 m south of the center
+        let store = synthetic::store(directory.path(), covered, |_, _| 700.0, |_, _| [9; 3]);
+        let patch = Patch::load(&store, area, RESOLUTION).unwrap();
         for row in 0..patch.grid {
             let height = patch.heights[row * patch.grid + patch.grid / 2];
             let (_, y) = patch.position(row, patch.grid / 2);
-            assert_eq!(height.is_nan(), y < -600.0, "at {y}");
+            assert_eq!(height.is_nan(), y < -300.0, "at {y}");
         }
     }
 
     #[test]
-    fn fails_without_any_data() {
-        let store = TileStore::offline("does/not/exist");
+    fn missing_tiles_are_an_error() {
+        // otherwise there would be holes in the terrain
+        let directory = tempfile::tempdir().unwrap();
+        let some = tiles().into_iter().skip(1);
+        let store = synthetic::store(directory.path(), some, slope, quadrants);
         let error = Patch::load(&store, AREA, RESOLUTION).unwrap_err();
+        assert!(error.to_string().contains("was not downloaded"));
+    }
+
+    #[test]
+    fn fails_abroad() {
+        let abroad = Area {
+            northing: 1_000_000,
+            ..AREA
+        };
+        let error = Patch::load(&TileStore::offline(""), abroad, RESOLUTION).unwrap_err();
         assert!(error.to_string().contains("no height data"));
     }
 

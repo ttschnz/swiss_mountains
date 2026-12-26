@@ -21,6 +21,12 @@ use crate::terrain::{Area, Patch, Resolution};
 use crate::tiles::{TileRequest, TileStore};
 use crate::{viewer, webp};
 
+/// Limits how much is done in parallel. The largest part are the pixels while drawing a
+/// picture, and the aerial images before they are scaled down.
+const MAX_MEMORY: usize = 4 << 30;
+const MEMORY_PER_PIXEL: usize = 50;
+const MEMORY_PER_PEAK: usize = 100 << 20;
+
 /// How much terrain is shown around a peak: the radius in metres per metre of altitude.
 const RADIUS_PER_ALTITUDE: i32 = 2;
 /// The compass direction of the first picture. The viewer starts with the same.
@@ -60,6 +66,15 @@ impl Settings {
         let version = env!("CARGO_PKG_VERSION");
         format!("{:016x}", fingerprint(format!("{version} {self:?}")))[..8].to_string()
     }
+
+    /// How many threads can be used without running out of memory.
+    fn threads(&self) -> usize {
+        let memory = MEMORY_PER_PEAK + MEMORY_PER_PIXEL * self.width * self.height;
+        thread::available_parallelism()
+            .map_or(4, usize::from)
+            .min(MAX_MEMORY / memory)
+            .max(1)
+    }
 }
 
 /// The part of the terrain which is shown for a peak.
@@ -90,18 +105,22 @@ pub fn export<'a>(
 ) -> Vec<Card<'a>> {
     let start = Instant::now();
     let progress = Progress::new("exporting peaks", peaks.len());
+    let threads = settings.threads();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .build()
+        .expect("threads can be created");
     let next = AtomicUsize::new(0);
     let cards = Mutex::new(vec![]);
     // Rayon would start with further peaks while one of them is waiting for something, so
     // there could be any number of them in memory. That is why there are normal threads
     // for the peaks, while everything that is parallel within a peak uses rayon.
-    let threads = thread::available_parallelism().map_or(4, usize::from);
     thread::scope(|scope| {
         for _ in 0..threads.min(peaks.len()) {
             scope.spawn(|| loop {
                 let index = next.fetch_add(1, Ordering::Relaxed);
                 let Some(peak) = peaks.get(index) else { break };
-                match export_peak(peak, store, settings, directory) {
+                match export_peak(peak, store, settings, directory, &pool) {
                     Ok(card) => cards.lock().unwrap().push((index, card)),
                     Err(error) => error!("{} is not possible: {error:#}", peak.name),
                 }
@@ -125,6 +144,7 @@ fn export_peak<'a>(
     store: &TileStore,
     settings: &Settings,
     directory: &Path,
+    pool: &rayon::ThreadPool,
 ) -> Result<Card<'a>> {
     let name = format!(
         "{}_{}_{}_{}",
@@ -154,7 +174,8 @@ fn export_peak<'a>(
         write_atomically(&terrain, viewer::scene(&patch, TEXTURE_QUALITY)?.as_bytes())?;
         write_atomically(&picture, &draw_picture(&patch, settings)?)?;
     } else {
-        write_atomically(&picture, &draw_animation(&patch, settings)?)?;
+        let animation = pool.install(|| draw_animation(&patch, settings))?;
+        write_atomically(&picture, &animation)?;
     }
     debug!(
         "{}: loaded in {:.0?}, exported in {:.0?}",
@@ -290,6 +311,18 @@ mod test {
         assert_eq!(animation.len(), 3);
         assert_eq!(animation.get_frame(2).unwrap().get_time_ms(), 1500);
         assert!(!cards[0].view.contains("source"));
+    }
+
+    #[test]
+    fn large_pictures_use_fewer_threads() {
+        let mut settings = settings(Format::Webp);
+        let all = settings.threads();
+        (settings.width, settings.height) = (8000, 4000);
+        assert!(settings.threads() <= 2);
+        (settings.width, settings.height) = (16_000, 16_000);
+        assert_eq!(settings.threads(), 1);
+        (settings.width, settings.height) = (1000, 625);
+        assert_eq!(settings.threads(), all.min(31));
     }
 
     #[test]

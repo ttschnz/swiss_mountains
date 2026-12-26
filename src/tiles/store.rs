@@ -168,11 +168,10 @@ impl TileStore {
         let bytes = match fs::read(&path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == ErrorKind::NotFound => {
-                if self.downloader.is_none() {
-                    debug!("{request:?} is not available offline");
-                    return Ok(None);
-                }
-                bail!("{} was not downloaded", dataset.item(tile).unwrap());
+                bail!(
+                    "{} was not downloaded",
+                    dataset.item(tile).unwrap_or_default()
+                );
             }
             Err(error) => {
                 return Err(error).with_context(|| format!("could not read {path:?}"));
@@ -544,13 +543,14 @@ mod test {
         let directory = tempfile::tempdir().unwrap();
         let store = TileStore::offline(directory.path());
         store.fetch([request(Detail::Overview)]);
-        assert!(store.heights(TILE, Detail::Overview).unwrap().is_none());
+        // it must not be mistaken for a place without data
+        assert!(store.heights(TILE, Detail::Overview).is_err());
 
         let path = store.path(&request(Detail::Overview)).unwrap();
         let content = Dataset::SwissAlti3d.prepare(PREFIX.to_vec(), Detail::Overview);
         write_atomically(&path, &content.unwrap()).unwrap();
         assert!(store.heights(TILE, Detail::Overview).unwrap().is_some());
-        assert!(store.heights(TILE, Detail::Full).unwrap().is_none());
+        assert!(store.heights(TILE, Detail::Full).is_err());
     }
 
     #[test]
@@ -559,9 +559,9 @@ mod test {
         let store = TileStore::offline(directory.path());
         let path = store.path(&request(Detail::Overview)).unwrap();
         write_atomically(&path, b"incomplete").unwrap();
-        assert!(store.heights(TILE, Detail::Overview).is_err());
+        let error = store.heights(TILE, Detail::Overview).unwrap_err();
+        assert!(format!("{error:#}").contains("damaged"));
         assert!(!path.exists());
-        assert!(store.heights(TILE, Detail::Overview).unwrap().is_none());
     }
 
     #[test]
