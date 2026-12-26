@@ -15,6 +15,9 @@ The answer also shows where the mountain is on the
 [![Download Anki Deck](https://img.shields.io/badge/Download%20Deck-.apkg-success?style=for-the-badge&logo=anki&logoColor=white)](https://github.com/ttschnz/swiss_mountains/raw/main/docs/assets/Mountains.apkg)
 
 ## Cards
+A red dot hovers above the mountain in question, whose name is blurred. Click on the name to
+check if you know it. This also reveals the most important peaks around it, like on the answer.
+
 The mountain turns slowly by itself. Swipe over it, or drag it with the mouse, to see it from
 another side:
 

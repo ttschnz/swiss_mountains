@@ -93,6 +93,9 @@ only one that can be extended with the ideas in the [roadmap](ROADMAP.md).
   mentioned in a `<source>`, which is one of them, but does not have an effect on its own.
 - The heights need about 90 KB, the aerial image 350 KB. The rest is because files in
   scripts have to be stored as text.
+- The names of the peaks are html elements on top of the terrain, which need 0.1 ms per frame.
+  Finding out from where they are visible takes 10 ms once, and 1 to 3 ms per frame while
+  tilting. On a Pixel 6a, tilting still reaches 60 frames per second.
 - Without a graphics card, a single picture takes 0.1 s on all cores. In this case, there is
   only one per second.
 

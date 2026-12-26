@@ -34,6 +34,12 @@ const RADIUS_PER_ALTITUDE: i32 = 2;
 /// The compass direction of the first picture. The viewer starts with the same.
 const START_HEADING: f32 = 270.0;
 
+/// How many of the other peaks can be labelled. The viewer leaves out some of them if there
+/// is not enough space.
+const MAX_NEIGHBOURS: usize = 8;
+/// How far away they can be, as a part of the radius. The terrain ends shortly after that.
+const NEIGHBOUR_DISTANCE: f64 = 0.99;
+
 /// Quality of the compressed images, from 0 to 100.
 const TEXTURE_QUALITY: f32 = 75.0;
 const PICTURE_QUALITY: f32 = 80.0;
@@ -88,6 +94,15 @@ fn area(peak: &Peak) -> Area {
         northing: peak.northing,
         radius: RADIUS_PER_ALTITUDE * peak.altitude,
     }
+}
+
+/// The peaks which are labelled, starting with the one the card is about.
+fn labelled_peaks(peak: &Peak) -> Vec<&Peak> {
+    let distance = NEIGHBOUR_DISTANCE * f64::from(area(peak).radius);
+    let neighbours = peak.neighbours(distance);
+    std::iter::once(peak)
+        .chain(neighbours.into_iter().take(MAX_NEIGHBOURS))
+        .collect()
 }
 
 /// All tiles that are necessary to show these peaks.
@@ -192,7 +207,8 @@ fn export_peak<'a>(
     let patch = Patch::load(store, area(peak), settings.resolution)?;
     let loaded = Instant::now();
     if let Some(terrain) = terrain {
-        write_atomically(&terrain, viewer::scene(&patch, TEXTURE_QUALITY)?.as_bytes())?;
+        let scene = viewer::scene(&patch, &labelled_peaks(peak), TEXTURE_QUALITY)?;
+        write_atomically(&terrain, scene.as_bytes())?;
         write_atomically(&picture, &draw_picture(&patch, settings)?)?;
     } else {
         let animation = pool.install(|| draw_animation(&patch, settings))?;
@@ -315,6 +331,8 @@ mod test {
             assert!(fs::read(picture).unwrap().starts_with(b"RIFF"));
             let terrain = fs::read_to_string(terrain).unwrap();
             assert!(terrain.starts_with("window.swissMountainsScene="));
+            let position = format!(r#""position":[0,0,{}]"#, card.peak.altitude);
+            assert!(terrain.contains(&position), "it should be labelled");
             let name = map.file_name().unwrap().to_str().unwrap();
             assert_eq!(card.map, format!(r#"<img src="{name}">"#));
             let map = fs::read(map).unwrap();
@@ -374,6 +392,29 @@ mod test {
         assert_eq!(animation.len(), 3);
         assert_eq!(animation.get_frame(2).unwrap().get_time_ms(), 1500);
         assert!(!cards[0].view.contains("source"));
+    }
+
+    #[test]
+    fn labels_are_on_the_terrain() {
+        let labels = |name: &str| {
+            let peak = peaks::all().iter().find(|peak| peak.name == name).unwrap();
+            let labels = labelled_peaks(peak);
+            let Area {
+                easting,
+                northing,
+                radius,
+            } = area(peak);
+            for label in &labels {
+                assert!(label.distance_to(easting, northing) < radius.into());
+            }
+            labels.iter().map(|peak| peak.name).collect::<Vec<_>>()
+        };
+        let eiger = labels("Eiger");
+        assert_eq!(eiger[0], "Eiger");
+        assert_eq!(eiger.len(), 1 + MAX_NEIGHBOURS);
+        // It is almost at the border there, but still the largest one that is visible.
+        assert_eq!(labels("Tschuggen")[1], "Eiger");
+        assert_eq!(labels("Napf"), ["Napf"]);
     }
 
     #[test]

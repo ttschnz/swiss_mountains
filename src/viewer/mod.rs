@@ -13,6 +13,7 @@ use anyhow::{anyhow, Result};
 use base64::prelude::{Engine, BASE64_STANDARD};
 use serde_json::json;
 
+use crate::peaks::Peak;
 use crate::terrain::Patch;
 
 /// The program that displays the terrain.
@@ -30,7 +31,11 @@ const HEIGHT_STEP: f32 = 1.0;
 /// `center` contains the LV95 coordinates of the origin, and everything else is relative
 /// to it. The terrain is a list of square patches with their own resolution, so that it
 /// is possible to add a coarser version of the wider surroundings.
-pub fn scene(patch: &Patch, texture_quality: f32) -> Result<String> {
+///
+/// The first one of the `peaks` is the mountain that has to be guessed. The names of the
+/// others are only revealed together with it, as far as there is enough space. So they have
+/// to be ordered by importance.
+pub fn scene(patch: &Patch, peaks: &[&Peak], texture_quality: f32) -> Result<String> {
     let base = patch
         .heights
         .iter()
@@ -53,9 +58,15 @@ pub fn scene(patch: &Patch, texture_quality: f32) -> Result<String> {
         patch.texture_size,
         texture_quality,
     )?;
+    let area = patch.area;
+    let peaks = peaks.iter().map(|peak| {
+        let (x, y) = (peak.easting - area.easting, peak.northing - area.northing);
+        json!({ "name": peak.name, "position": [x, y, peak.altitude] })
+    });
     let scene = json!({
         "version": FORMAT_VERSION,
-        "center": [patch.area.easting, patch.area.northing],
+        "center": [area.easting, area.northing],
+        "peaks": peaks.collect::<Vec<_>>(),
         "patches": [{
             "radius": patch.area.radius,
             "grid": patch.grid,
@@ -65,7 +76,25 @@ pub fn scene(patch: &Patch, texture_quality: f32) -> Result<String> {
             "texture": format!("data:image/webp;base64,{}", BASE64_STANDARD.encode(texture)),
         }],
     });
-    Ok(format!("window.swissMountainsScene={scene};\n"))
+    Ok(to_script(&scene.to_string()))
+}
+
+/// Assigns json to a variable. Umlauts are escaped, as it is not certain that a script is
+/// read as UTF-8 everywhere.
+fn to_script(json: &str) -> String {
+    let mut script = String::with_capacity(json.len() + 50);
+    script.push_str("window.swissMountainsScene=");
+    for character in json.chars() {
+        if character.is_ascii() {
+            script.push(character);
+        } else {
+            for unit in character.encode_utf16(&mut [0; 2]) {
+                script.push_str(&format!("\\u{unit:04x}"));
+            }
+        }
+    }
+    script.push_str(";\n");
+    script
 }
 
 #[cfg(test)]
@@ -73,6 +102,7 @@ mod test {
     use super::*;
     use crate::camera::Orbit;
     use crate::mesh::Mesh;
+    use crate::peaks;
     use serde_json::Value;
     use std::io::Write;
     use std::process::{Command, Stdio};
@@ -99,6 +129,20 @@ mod test {
             }
         };
         Patch::synthetic(4000, grid, 1, height, |_, _| [0; 3])
+    }
+
+    /// Most tests do not need any peaks.
+    fn scene(patch: &Patch, texture_quality: f32) -> Result<String> {
+        super::scene(patch, &[], texture_quality)
+    }
+
+    /// The Niesen and all peaks within 4 km.
+    fn peaks() -> Vec<&'static Peak> {
+        let mut peaks = peaks::all().iter();
+        let niesen = peaks.find(|peak| peak.name == "Niesen").unwrap();
+        let mut peaks = vec![niesen];
+        peaks.extend(niesen.neighbours(4000.0));
+        peaks
     }
 
     /// Executes javascript, where `viewer` contains the exported functions of the viewer
@@ -174,15 +218,7 @@ mod test {
             const outline = viewer.findOutline(viewer.createMesh(scene.patches[0]), 4000);
             const camera = viewer.fitCamera(outline, 4000, 1.6);
             const { right, up, forward } = viewer.cameraAxes(70, camera.elevation);
-            // the same calculation as in the shader
-            const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-            const p = [500, -1500, 1800 - camera.target];
-            const depth = dot(p, forward) + camera.distance;
-            return [
-                dot(p, right) / camera.extent[0] / depth,
-                (dot(p, up) - camera.shift * depth) / camera.extent[1] / depth,
-                depth,
-            ];";
+            return viewer.project(camera, { right, up, forward }, [500, -1500, 1800]);";
         let Some(actual) = run(&scene(&patch, 50.0).unwrap(), script) else {
             return;
         };
@@ -234,13 +270,97 @@ mod test {
     }
 
     #[test]
-    fn scene_contains_the_location() {
-        let scene = scene(&patch(10), 50.0).unwrap();
+    fn viewer_knows_what_is_hidden() {
+        // a ridge from north to south, and nothing in the far west
+        let height = |x: f32, _| match x {
+            1300.0..1700.0 => 1500.0,
+            -3000.0.. => 500.0,
+            _ => f32::NAN,
+        };
+        let patch = Patch::synthetic(4000, 100, 1, height, |_, _| [0; 3]);
+        let script = "
+            const [{ grid, radius }] = scene.patches;
+            const { points } = viewer.createMesh(scene.patches[0]);
+            const camera = { distance: 7200, target: 1000, highest: 1500 };
+            const isHidden = (heading, position) => {
+                const axes = viewer.cameraAxes(heading, 10);
+                return viewer.isHidden({ points, grid, radius }, camera, axes, position);
+            };
+            const headings = [0, 90, 180, 270];
+            return [
+                headings.map((heading) => isHidden(heading, [0, 0, 600])),
+                headings.map((heading) => isHidden(heading, [0, 0, 1450])),
+                headings.map((heading) => isHidden(heading, [-3500, 0, 600])),
+            ];";
+        let Some(actual) = run(&scene(&patch, 50.0).unwrap(), script) else {
+            return;
+        };
+        // the ridge is only in the way when looking from east to west
+        assert_eq!(actual[0], json!([false, false, false, true]));
+        assert_eq!(
+            actual[1],
+            json!([false, false, false, false]),
+            "it is almost as high"
+        );
+        assert_eq!(
+            actual[2],
+            json!([true, true, true, true]),
+            "there is no terrain"
+        );
+    }
+
+    #[test]
+    fn viewer_finds_space_for_labels() {
+        let script = "
+            // 60 x 20 pixels, above a summit which is 40 pixels lower
+            const place = (x, ...obstacles) =>
+                viewer.placeLabel([x, 100], 40, [60, 20], obstacles, 400);
+            return [
+                [place(200), place(10), place(395)],
+                [place(200, [215, 30, 300, 50]), place(200, [100, 30, 180, 50])],
+                [place(200, [190, 30, 300, 50]), place(200, [190, 70, 300, 90])],
+                [place(200, [215, 70, 300, 90]), place(200, [190, 110, 300, 130])],
+                [place(200, [100, 30, 170, 50], [225, 30, 300, 50])],
+                [place(200, [180, 0, 180, 90, 8]), place(200, [190, 0, 190, 90, 8])],
+            ];";
+        let Some(actual) = run(&scene(&patch(10), 50.0).unwrap(), script) else {
+            return;
+        };
+        assert_eq!(actual[0], json!([170, 0, 340]), "within the picture");
+        assert_eq!(actual[1], json!([150, 185]), "next to another label");
+        assert_eq!(actual[2], json!([null, null]), "the line would be covered");
+        assert_eq!(actual[3], json!([170, 170]), "not in the way");
+        assert_eq!(actual[4], json!([null]), "too little space");
+        assert_eq!(actual[5], json!([193, 200]), "extra distance, if possible");
+    }
+
+    #[test]
+    fn viewer_drops_what_is_short() {
+        let script = "
+            const drop = (list, minimum) => viewer.dropShort(list.map(Boolean), minimum).map(Number);
+            return [
+                drop([1, 1, 0, 1, 0, 0, 1], 3), // the end is connected to the start
+                drop([0, 1, 1, 0, 1, 1, 1], 3),
+                drop([1, 1, 1], 3),
+            ];";
+        let Some(actual) = run(&scene(&patch(10), 50.0).unwrap(), script) else {
+            return;
+        };
+        let expected = json!([[1, 1, 0, 0, 0, 0, 1], [0, 0, 0, 0, 1, 1, 1], [1, 1, 1]]);
+        assert_eq!(actual, expected);
+    }
+
+    fn parse(scene: &str) -> Value {
         let json = scene
             .strip_prefix("window.swissMountainsScene=")
             .and_then(|scene| scene.strip_suffix(";\n"))
             .unwrap();
-        let scene: Value = serde_json::from_str(json).unwrap();
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn scene_contains_the_location() {
+        let scene = parse(&scene(&patch(10), 50.0).unwrap());
         assert_eq!(scene["center"], json!([2_600_000, 1_200_000]));
         assert_eq!(scene["patches"][0]["radius"], 4000);
         let texture = scene["patches"][0]["texture"].as_str().unwrap();
@@ -248,10 +368,53 @@ mod test {
     }
 
     #[test]
+    fn scene_contains_the_peaks() {
+        let peaks = peaks();
+        let mut patch = patch(10);
+        patch.area.easting = peaks[0].easting;
+        patch.area.northing = peaks[0].northing - 100;
+        let script = super::scene(&patch, &peaks, 50.0).unwrap();
+        assert!(script.is_ascii());
+        let labels = &parse(&script)["peaks"];
+        let expected = json!({ "name": "Niesen", "position": [0, 100, 2362] });
+        assert_eq!(labels[0], expected);
+        let names = labels
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|label| &label["name"]);
+        assert!(names.eq(peaks.iter().map(|peak| peak.name)));
+        assert!(peaks.iter().any(|peak| peak.name == "Meiehöri"));
+    }
+
+    #[test]
     #[ignore = "creates a file for tests/viewer.test.mjs"]
     fn write_scene_for_browser_test() {
+        let peaks = peaks();
+        let mut patch = patch(40);
+        patch.area.easting = peaks[0].easting;
+        patch.area.northing = peaks[0].northing;
+        for height in &mut patch.heights {
+            *height -= 1000.0; // low enough to not hide any of the peaks
+        }
+        // a red mark on the ground that has a name as well, to compare where they are
+        let (row, column) = (15, 30);
+        let (x, y) = patch.position(row, column);
+        for index in 0..patch.texture_size.pow(2) {
+            let distance = |index, center| {
+                (index as f32 + 0.5) / patch.texture_size as f32 - (center as f32 + 0.5) / 40.0
+            };
+            let to_east = distance(index % patch.texture_size, column);
+            let to_south = distance(index / patch.texture_size, row);
+            if to_east.hypot(to_south) < 0.03 {
+                patch.texture[3 * index..][..3].copy_from_slice(&[255, 0, 0]);
+            }
+        }
+        let mut scene = parse(&super::scene(&patch, &peaks, 90.0).unwrap());
+        let mark = json!({ "name": "Mark", "position": [x, y, patch.heights[row * 40 + column]] });
+        scene["peaks"].as_array_mut().unwrap().push(mark);
         let path = format!("{}/tests/data/scene.js", env!("CARGO_MANIFEST_DIR"));
-        std::fs::write(path, scene(&patch(40), 50.0).unwrap()).unwrap();
+        std::fs::write(path, to_script(&scene.to_string())).unwrap();
     }
 
     #[test]

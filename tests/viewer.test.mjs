@@ -24,6 +24,10 @@ const FILES = {
   "niesen.js": read("data/scene.js"),
   "eiger.js": read("data/scene.js"),
   "slow.js": read("data/scene.js"),
+  // the first version did not contain any names
+  "old.js": read("data/scene.js").replace('"peaks":', '"unknown":'),
+  // the last peak is on a red mark on the ground, and is the one to guess here
+  "mark.js": read("data/scene.js").replace(/"peaks":\[(.*),({[^{]*})\]/, '"peaks":[$2,$1]'),
 };
 
 /** Does the same as the reviewer of Anki (ts/reviewer/index.ts) when showing a card. */
@@ -99,6 +103,18 @@ const PAGE = `<!doctype html>
     state.onColumn(rows.reverse());
     state.onColumn = null;
   }
+
+  const visibleNames = () =>
+    [...document.querySelectorAll(".pin")]
+      .filter((pin) => getComputedStyle(pin).opacity === "1")
+      .map((pin) => pin.textContent);
+  const centerOf = (selector) => {
+    const { x, y, width, height } = document.querySelector(selector).getBoundingClientRect();
+    return [x + width / 2, y + height / 2];
+  };
+  // AnkiDroid and AnkiMobile do not turn the card when tapping on a link
+  const isLink = (selector) =>
+    document.elementFromPoint(...centerOf(selector)).closest("a[href]") !== null;
 </script>`;
 
 const names = [process.env.CHROMIUM, "chromium", "chromium-browser", "google-chrome", "chrome"];
@@ -128,6 +144,34 @@ async function open() {
     return result.value;
   };
   run.send = (method, params) => send(method, params, sessionId);
+  run.click = async (selector) => {
+    const [x, y] = await run(`centerOf("${selector}")`);
+    for (const type of ["mousePressed", "mouseReleased"]) {
+      const event = { type, x, y, button: "left", clickCount: 1 };
+      await run.send("Input.dispatchMouseEvent", event);
+    }
+  };
+  /** Looks at a picture of the name. The styles do not tell if it was really drawn. */
+  run.isReadable = async () => {
+    const clip = await run(`(() => {
+      const label = document.querySelector(".guess .pin-label").getBoundingClientRect();
+      const { x, y, width, height } = label;
+      return { x: x + 3, y: y + 3, width: width - 6, height: height - 6, scale: 1 };
+    })()`);
+    const { data } = await run.send("Page.captureScreenshot", { clip });
+    const darkest = await run(`(async () => {
+      const image = new Image();
+      image.src = "data:image/png;base64,${data}";
+      await image.decode();
+      const { width, height } = image;
+      const canvas = Object.assign(document.createElement("canvas"), { width, height });
+      const context = canvas.getContext("2d");
+      context.drawImage(image, 0, 0);
+      return Math.min(...context.getImageData(0, 0, width, height).data);
+    })()`);
+    // the text is almost black, and gray while it is blurred
+    return darkest < 80;
+  };
   const url = `http://127.0.0.1:${server.address().port}/`;
   await run.send("Page.navigate", { url });
   await waitFor(run, "document.readyState === 'complete' && typeof show === 'function'");
@@ -157,9 +201,11 @@ async function swipe(run, [startX, startY], [endX, endY]) {
   await sleep(200);
 }
 
+/** The condition is either code for the page or a function. */
 async function waitFor(run, condition) {
+  const check = typeof condition === "function" ? condition : () => run(condition);
   for (let i = 0; i < 100; i++) {
-    if (await run(condition).catch(() => false)) return;
+    if (await check().catch(() => false)) return;
     await sleep(50);
   }
   assert.fail(`${condition} did not happen`);
@@ -249,6 +295,114 @@ test("there is a wall below the terrain", options, async () => {
   assert.ok(wall[0][0] > wall.at(-1)[0]);
   assert.equal(String(column[0]), background);
   assert.equal(String(column.at(-1)), background);
+});
+
+test("the name is blurred until it is clicked", options, async () => {
+  const run = await open();
+  await run("show(question('niesen'))");
+  await waitFor(run, "isLive() && visibleNames().length > 0");
+  assert.deepEqual(await run("visibleNames()"), ["Niesen"]);
+  assert.equal(await run.isReadable(), false);
+  assert.equal(await run("isLink('.guess .pin-label')"), true);
+  assert.equal(await run("isLink('canvas')"), false);
+
+  await run.click("canvas");
+  await sleep(500);
+  assert.equal(await run.isReadable(), false);
+
+  await run.click(".guess .pin-label");
+  await waitFor(run, "visibleNames().includes('Meiehöri')");
+  await waitFor(run, run.isReadable);
+  assert.equal(await run("visibleNames()[0]"), "Niesen");
+  assert.equal(await run("isLink('.guess .pin-label')"), false);
+  assert.equal(await run("location.hash"), "");
+
+  // the same card can be the next one again
+  await run("show(question('niesen'))");
+  await waitFor(run, "isLive()");
+  assert.equal(await run.isReadable(), false);
+  assert.deepEqual(await run("visibleNames()"), ["Niesen"]);
+});
+
+test("the answer contains all names", options, async () => {
+  const run = await open();
+  await run("show(question('niesen'))");
+  await waitFor(run, "isLive()");
+  await run("show(answer('niesen'))");
+  await waitFor(run, "visibleNames().includes('Meiehöri')");
+  await waitFor(run, run.isReadable);
+  // some platforms load the page again
+  const again = await open();
+  await again("show(answer('niesen'))");
+  await waitFor(again, "visibleNames().includes('Meiehöri')");
+  await waitFor(again, again.isReadable);
+});
+
+test("the names are hidden with old styles", options, async () => {
+  const run = await open();
+  // AnkiDroid still uses the old styles after importing a newer deck, until it is restarted
+  await run(`document.querySelector("style").textContent = \`
+    .mountain { position: relative }
+    .mountain img { display: block; width: 100% }
+    .mountain canvas { position: absolute; top: 0; left: 0; width: 100%; height: 100% }\`, 0`);
+  await run("show(question('niesen'))");
+  await waitFor(run, "isLive() && visibleNames().length > 0");
+  assert.deepEqual(await run("visibleNames()"), ["Niesen"]);
+  assert.equal(await run.isReadable(), false);
+});
+
+/** Returns how far a pin is to the right and below of the summit it belongs to, in pixels. */
+async function measurePin(run, card = "niesen") {
+  // keep the picture after it was displayed, to be able to read it
+  await run(`
+    const { getContext } = HTMLCanvasElement.prototype;
+    HTMLCanvasElement.prototype.getContext = function (type, options) {
+      return getContext.call(this, type, { ...options, preserveDrawingBuffer: true });
+    }, 0`);
+  await run(`show(answer("${card}"))`);
+  await waitFor(run, "isLive()");
+  // there is a red mark on the ground, which has a name as well
+  return run(`(() => {
+    const canvas = document.querySelector("canvas");
+    const { width, height } = canvas;
+    const copy = Object.assign(document.createElement("canvas"), { width, height });
+    const context = copy.getContext("2d");
+    context.drawImage(canvas, 0, 0);
+    const { data } = context.getImageData(0, 0, width, height);
+    const mark = [];
+    for (let i = 0; i < width * height; i++) {
+      if (data[4 * i] > 180 && data[4 * i + 1] < 80) mark.push([i % width, i / width]);
+    }
+    const mean = (axis) => mark.reduce((sum, pixel) => sum + pixel[axis], 0) / mark.length;
+    const isMark = (pin) => pin.textContent === "Mark";
+    const pin = [...document.querySelectorAll(".pin")].find(isMark).getBoundingClientRect();
+    const area = canvas.getBoundingClientRect();
+    const x = ((pin.left - area.left) / area.width) * width;
+    const y = ((pin.top - area.top) / area.height) * height;
+    return [x - mean(0), y - mean(1)];
+  })()`);
+}
+
+test("the pins hover slightly above the summits", options, async () => {
+  // AnkiDroid has a setting for the size of cards, which is implemented like this
+  for (const zoom of [1, 0.6]) {
+    const run = await open();
+    await run(`document.documentElement.style.zoom = ${zoom}, 0`);
+    const [x, y] = await measurePin(run);
+    assert.ok(Math.abs(x) < 3 && y < -3 && y > -8, `it is at ${x}, ${y}`);
+  }
+  // the red dot is higher up
+  const [x, y] = await measurePin(await open(), "mark");
+  assert.ok(Math.abs(x) < 3 && y < -8 && y > -16, `it is at ${x}, ${y}`);
+});
+
+test("cards without names still work", options, async () => {
+  const run = await open();
+  await run("show(question('old'))");
+  await waitFor(run, "isLive()");
+  await run("show(answer('old'))");
+  await waitFor(run, "isLive()");
+  assert.equal(await run("document.querySelector('.pin')"), null);
 });
 
 test("a card that is shown twice while loading still works", options, async () => {
@@ -403,6 +557,32 @@ test("swiping up or down tilts the mountain, which continues to turn", options, 
   await sleep(2500);
   const turned = difference(await run("state.heading"), heading);
   assert.ok(turned > 10 && turned < 60, `turned by ${turned}`);
+});
+
+test("a swipe can start on the name", options, async () => {
+  const run = await open();
+  await run("show(question('niesen'))");
+  await waitFor(run, "isLive() && visibleNames().length > 0");
+  const [x, y] = await run("centerOf('.guess .pin-label')");
+  const area = await run("document.querySelector('canvas').getBoundingClientRect().toJSON()");
+  const [column, row] = [(x - area.x) / area.width, (y - area.y) / area.height];
+  let before = await run("state.heading");
+  await swipe(run, [column, row], [column + 0.3, row]);
+  assert.ok(difference(await run("state.heading"), before) > 30);
+
+  // with a mouse, there is a click at the end
+  before = await run("state.heading");
+  const mouse = (type, x) =>
+    run.send("Input.dispatchMouseEvent", { type, x, y, button: "left", buttons: 1, clickCount: 1 });
+  await mouse("mousePressed", x);
+  for (let i = 1; i <= 10; i++) await mouse("mouseMoved", x + (i / 10) * 0.3 * area.width);
+  await mouse("mouseReleased", x + 0.3 * area.width);
+  await sleep(300);
+  assert.ok(difference(await run("state.heading"), before) > 30);
+  assert.equal(await run.isReadable(), false);
+  // it can still be revealed
+  await run.click(".guess .pin-label");
+  await waitFor(run, run.isReadable);
 });
 
 test("only taps are left to the app", options, async () => {

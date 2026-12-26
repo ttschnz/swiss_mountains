@@ -11,6 +11,8 @@ const DISTANCE: f32 = 1.8;
 const ELEVATION: f32 = 10.0;
 /// Part of the picture that is filled by the terrain at its widest point.
 const FILL: f32 = 0.96;
+/// Part of the remaining space that is above the terrain, where the names of the peaks are.
+const SPACE_ABOVE: f32 = 0.8;
 
 /// A camera that turns around the center of the terrain and always looks at it.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -56,12 +58,14 @@ impl Orbit {
             }
         }
         let half_width = width.max((top - bottom) / 2.0 * aspect) / FILL;
+        let half_height = half_width / aspect;
+        let remaining = 2.0 * half_height * FILL - (top - bottom);
         Self {
             distance,
             target,
             elevation,
-            extent: (half_width, half_width / aspect),
-            shift: (top + bottom) / 2.0,
+            extent: (half_width, half_height),
+            shift: (top + bottom) / 2.0 + (SPACE_ABOVE - 0.5) * remaining,
         }
     }
 
@@ -164,7 +168,12 @@ mod test {
             }
             assert!(x_max < 0.961 && y_max < 0.961, "{aspect}: {x_max} {y_max}");
             assert!((x_max.max(y_max) - 0.96).abs() < 0.005, "{aspect}");
-            assert!((y_min + y_max).abs() < 0.005, "{aspect}: {y_min} {y_max}");
+            let (above, below) = (0.96 - y_max, 0.96 + y_min);
+            let expected = SPACE_ABOVE * (above + below);
+            assert!(
+                (above - expected).abs() < 0.005,
+                "{aspect}: {above} {below}"
+            );
         }
     }
 }

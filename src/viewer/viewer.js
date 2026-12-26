@@ -273,7 +273,7 @@
   // --- camera ----------------------------------------------------------------------------
 
   /** Counterpart of src/camera.rs, which contains more explanations. */
-  const CAMERA = { distance: 1.8, elevation: 10, fill: 0.96 };
+  const CAMERA = { distance: 1.8, elevation: 10, fill: 0.96, spaceAbove: 0.8 };
 
   /**
    * How far the camera can be tilted. Near the horizon, summits stand out against the sky,
@@ -312,12 +312,15 @@
       );
     }
     const halfWidth = Math.max(width, ((top - bottom) / 2) * aspect) / CAMERA.fill;
+    const halfHeight = halfWidth / aspect;
+    const remaining = 2 * halfHeight * CAMERA.fill - (top - bottom);
     return {
       distance,
       target,
+      highest,
       elevation,
-      extent: [halfWidth, halfWidth / aspect],
-      shift: (top + bottom) / 2,
+      extent: [halfWidth, halfHeight],
+      shift: (top + bottom) / 2 + (CAMERA.spaceAbove - 0.5) * remaining,
     };
   }
 
@@ -633,8 +636,7 @@
       /** Starts from the beginning, or continues with the view of the question. */
       start(name) {
         swipe = null;
-        const isAnswer = document.getElementById("answer") !== null;
-        const last = isAnswer ? restore() : null;
+        const last = isAnswer() ? restore() : null;
         if (last && last.name === name) {
           state = last;
           return;
@@ -650,6 +652,393 @@
         store();
       },
     };
+  }
+
+  // --- names -----------------------------------------------------------------------------
+
+  /**
+   * Position of a point in the picture, from -1 (left, bottom) to 1 (right, top), and its
+   * distance. This is the same calculation as in the vertex shader.
+   */
+  function project(camera, { right, up, forward }, [x, y, z]) {
+    const dot = (axis) => axis[0] * x + axis[1] * y + axis[2] * (z - camera.target);
+    const depth = dot(forward) + camera.distance;
+    return [
+      dot(right) / depth / camera.extent[0],
+      (dot(up) / depth - camera.shift) / camera.extent[1],
+      depth,
+    ];
+  }
+
+  /** Whether a summit is not visible, because there is terrain in front of it. */
+  function isHidden({ points, grid, radius }, camera, { forward }, [x, y, z]) {
+    const cell = (2 * radius) / grid;
+    let column = (radius + x) / cell;
+    let row = (radius - y) / cell;
+    let height = z;
+    const ground = () => points[3 * (Math.floor(row) * grid + Math.floor(column)) + 2];
+    // next to the national border, the terrain can be missing
+    if (!(ground() > 0)) return true;
+
+    // Follow the line of sight towards the camera. Every second cell is enough.
+    const east = -camera.distance * forward[0] - x;
+    const north = -camera.distance * forward[1] - y;
+    const up = camera.target - camera.distance * forward[2] - z;
+    const steps = Math.hypot(east, north) / (2 * cell);
+    const columnStep = east / cell / steps;
+    const rowStep = -north / cell / steps;
+    const heightStep = up / steps;
+    while (height < camera.highest || heightStep < 0) {
+      column += columnStep;
+      row += rowStep;
+      height += heightStep;
+      if (column < 0 || column >= grid || row < 0 || row >= grid) return false;
+      if (ground() > height) return true;
+    }
+    return false; // there is nothing higher
+  }
+
+  /**
+   * Finds a place for the label on top of a line, which ends at the summit [x, y]. It can
+   * move to the side to avoid the obstacles, as long as it still touches the line.
+   *
+   * Obstacles are areas [left, top, right, bottom]. Labels, but not their lines, keep some
+   * extra distance if there is a fifth value. Returns the position of the left edge, or null
+   * if there is not enough space.
+   */
+  function placeLabel([x, y], top, [labelWidth, labelHeight], obstacles, width) {
+    /** Space around labels and lines in pixels. */
+    const margin = 5;
+    let start = 0;
+    let end = width;
+    for (const [left, upper, right, lower, extra = 0] of obstacles) {
+      if (lower + margin < top || upper - margin > y) continue;
+      if (left - margin < x && right + margin > x) return null; // it is on the line
+      if (upper - margin > top + labelHeight) continue; // it is only next to the line
+      if (right < x) start = Math.max(start, Math.min(right + margin + extra, x));
+      else end = Math.min(end, Math.max(left - margin - extra, x));
+    }
+    if (end - start < labelWidth) return null;
+    return Math.max(start, Math.min(x - labelWidth / 2, end - labelWidth));
+  }
+
+  /**
+   * Replaces everything that is true for less than `minimum` items in a row by false. The
+   * end of the list is connected to its start.
+   */
+  function dropShort(list, minimum) {
+    const at = (index) => list[(index + list.length) % list.length];
+    return list.map((value, index) => {
+      if (!value) return false;
+      let length = 1;
+      for (let i = index - 1; length < minimum && at(i); i--) length++;
+      for (let i = index + 1; length < minimum && at(i); i++) length++;
+      return length >= minimum;
+    });
+  }
+
+  /**
+   * How the pins look. This is not part of card.css, as AnkiDroid still uses the old version
+   * of it for a while after importing a newer deck. Without these styles, the question would
+   * contain all names in plain text.
+   */
+  const PIN_STYLES = `
+    .pins {
+      position: absolute;
+      top: 0;
+      left: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      font-size: clamp(11px, min(1.5vw, 1.65vh), 15px);
+      /* high contrast modes would make the name visible */
+      forced-color-adjust: none;
+      pointer-events: none;
+      -webkit-user-select: none;
+      user-select: none;
+    }
+    .mountain:not(.live) .pins {
+      visibility: hidden;
+    }
+    .pin {
+      position: absolute;
+      top: 0;
+      left: 0;
+      transition: opacity 0.3s;
+      will-change: transform;
+    }
+    .pin.faded, .pins:not(.revealed) .pin:not(.guess) {
+      opacity: 0;
+    }
+
+    /* A pin consists of a line, a dot on the summit and a label. There can be snow behind
+       them, on which they would not be visible without the dark outline. */
+    .pin::before, .pin::after, .pin-label {
+      position: absolute;
+      background: white;
+      box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.55);
+    }
+    .pin::before {
+      content: "";
+      bottom: 0;
+      left: -1px;
+      width: 2px;
+      height: var(--line);
+    }
+    .pin::after {
+      content: "";
+      top: -0.25em;
+      left: -0.25em;
+      width: 0.5em;
+      height: 0.5em;
+      border-radius: 50%;
+    }
+    .pin-label {
+      top: 0;
+      left: 0;
+      z-index: 1;
+      padding: 0.15em 0.5em;
+      border-radius: 2px;
+      color: #1c1c20;
+      line-height: 1.35;
+      white-space: nowrap;
+      transition: color 0.3s, text-shadow 0.3s;
+      will-change: transform;
+    }
+
+    /* If the peak to guess is behind another one, it does not disappear. */
+    .pin.guess {
+      z-index: 1;
+      font-size: 1.15em;
+      font-weight: bold;
+    }
+    .pin.guess.faded {
+      opacity: 0.4;
+    }
+    .pin.guess::after {
+      background: #e3142b;
+      box-shadow: 0 0 0 1.5px white, 0 0 0 2.5px rgba(0, 0, 0, 0.55);
+    }
+    /* Only the shadow of the name is visible. A filter sometimes stayed after the click. */
+    .pins:not(.revealed) .guess .pin-label {
+      color: transparent;
+      text-shadow: 0 0 0.7em #1c1c20;
+    }
+    /* larger than the label, to be easier to hit on a phone */
+    .guess a {
+      position: absolute;
+      top: -0.5em;
+      right: -1em;
+      bottom: -1em;
+      left: -1em;
+      pointer-events: auto;
+      touch-action: pinch-zoom; /* the same as for the canvas */
+    }
+    .revealed .guess a {
+      display: none;
+    }`;
+
+  /**
+   * Labels the peaks with pins, which are html elements on top of the canvas.
+   *
+   * The first peak is the one to guess. Its name is blurred, and the others are missing,
+   * until it gets revealed. They have to be ordered by importance, as labels are only shown
+   * if there is enough space next to the more important ones.
+   */
+  function createPins(peaks, terrain, canvas) {
+    /** Length of the lines, as a part of the height of the picture. */
+    const LINE = 0.05;
+    /**
+     * How far the dots hover above the summits, as a part of the height of the label. On the
+     * summit, they would hide the shape of the peak. This is even more important for the one
+     * to guess, so its dot is further up.
+     */
+    const HOVER = 0.3;
+    const HOVER_GUESS = 0.5;
+    /**
+     * For this many directions, it is decided in advance which labels are visible. The
+     * following durations are numbers of directions as well, 5 of them take a second.
+     */
+    const DIRECTIONS = 180;
+    /** Labels that would disappear earlier than this are not shown at all. */
+    const MIN_VISIBLE = 10;
+    /** Labels stay if a summit is hidden for less than this. */
+    const MIN_HIDDEN = 3;
+    /** Labels start to disappear this long before there is no space for them. */
+    const FADE = 2;
+    /** How far labels can move to the side from one direction to the next, in pixels. */
+    const MAX_MOVE = 15;
+
+    const element = document.createElement("div");
+    element.className = "pins";
+    const styles = document.createElement("style");
+    styles.textContent = PIN_STYLES;
+    element.appendChild(styles);
+    const pins = peaks.map(({ name, position }, index) => {
+      const pin = document.createElement("div");
+      const isGuess = index === 0;
+      pin.className = isGuess ? "pin guess faded" : "pin faded";
+      const label = document.createElement("div");
+      label.className = "pin-label";
+      label.textContent = name;
+      pin.appendChild(label);
+      element.appendChild(pin);
+      return { element: pin, label, position, isGuess, isShown: false, left: 0 };
+    });
+
+    let isRevealed = false;
+    const getVisiblePins = () => (isRevealed ? pins : pins.slice(0, 1));
+    /** The last arguments of `update`. */
+    let last = [];
+
+    /**
+     * Returns the position of a summit in the picture, and of the top left corner of its
+     * label. `left` is null if there is no space for it.
+     */
+    function locate(pin, { camera, axes, width, height, obstacles }) {
+      const [relativeX, relativeY] = project(camera, axes, pin.position);
+      const x = ((1 + relativeX) / 2) * width;
+      const y = ((1 - relativeY) / 2) * height;
+      const [labelWidth, labelHeight] = pin.size;
+      if (pin.isGuess) {
+        // Always at the top, which leaves the space below for the others. As it does not
+        // move, it can be on whole pixels, where text is sharper.
+        const [top, left] = [0.015 * height, x - labelWidth / 2].map(Math.round);
+        return { x, y, top, left };
+      }
+      const top = Math.max(0, y - LINE * height - labelHeight);
+      return { x, y, top, left: placeLabel([x, y], top, pin.size, obstacles, width) };
+    }
+
+    /** Reserves the space of a label and its line. */
+    function addObstacles({ obstacles }, { size, isGuess }, { x, y, top, left }) {
+      const [width, height] = size;
+      const dot = isGuess ? height / 6 : 0; // the red one is larger, and further up
+      obstacles.push([left, top, left + width, top + height], [x, top, x, y, dot]);
+    }
+
+    /**
+     * Decides for all directions which labels are visible. Doing this in advance allows to
+     * leave out those that would only appear for a moment.
+     */
+    function plan(camera, width, height) {
+      const views = [];
+      for (let i = 0; i < DIRECTIONS; i++) {
+        const axes = cameraAxes((360 * i) / DIRECTIONS, camera.elevation);
+        views.push({ camera, axes, width, height, obstacles: [] });
+      }
+      for (const pin of getVisiblePins()) {
+        const { label, position } = pin;
+        pin.size = [label.offsetWidth, label.offsetHeight];
+        if (pin.elevation !== camera.elevation) {
+          // this does not depend on the size of the picture
+          const hidden = views.map(({ axes }) => isHidden(terrain, camera, axes, position));
+          pin.hidden = dropShort(hidden, MIN_HIDDEN);
+          pin.elevation = camera.elevation;
+        }
+        const places = views.map((view) => locate(pin, view));
+        if (pin.isGuess) {
+          pin.visible = pin.hidden.map((value) => !value);
+        } else {
+          // relative to the summit
+          const leftAt = (i) => {
+            const { x, left } = places[(i + DIRECTIONS) % DIRECTIONS];
+            return left === null ? NaN : left - x;
+          };
+          // If a label would have to jump, it is about to cross another one.
+          const canStay = (i) => Math.abs(leftAt(i + 1) - leftAt(i)) <= MAX_MOVE;
+          const visible = pin.hidden.map((value, i) => {
+            for (let j = i - FADE; j < i + FADE; j++) if (!canStay(j)) return false;
+            return !value;
+          });
+          pin.visible = dropShort(visible, MIN_VISIBLE);
+        }
+        views.forEach((view, i) => {
+          if (pin.isGuess || pin.visible[i]) addObstacles(view, pin, places[i]);
+        });
+      }
+    }
+
+    /** Moves the pins to where the peaks are in a picture of the given size. */
+    function update(camera, heading, width, height) {
+      const [lastCamera, lastHeading, lastWidth, lastHeight] = last;
+      const isResized = width !== lastWidth || height !== lastHeight;
+      if (camera !== lastCamera || isResized) plan(camera, width, height);
+      last = [camera, heading, width, height];
+
+      const turns = heading / 360;
+      const direction = Math.round((turns - Math.floor(turns)) * DIRECTIONS) % DIRECTIONS;
+      let maxMove = Infinity;
+      if (!isResized) {
+        const turned = Math.abs(heading - lastHeading);
+        const tilted = Math.abs(camera.elevation - lastCamera.elevation);
+        maxMove = (MAX_MOVE * (turned + tilted) * DIRECTIONS) / 360;
+      }
+      const axes = cameraAxes(heading, camera.elevation);
+      const view = { camera, axes, width, height, obstacles: [] };
+      // rounded, as every tiny difference would be some work for the browser
+      const translate = (x, y) => `translate(${x.toFixed(2)}px, ${y.toFixed(2)}px)`;
+      for (const pin of getVisiblePins()) {
+        const { x, y, top, left } = locate(pin, view);
+        if (left !== null) {
+          // relative to the summit
+          const target = left - x;
+          // When others appear next to a label, it should not jump to the side.
+          const move = pin.isShown ? maxMove : Infinity;
+          pin.left = Math.max(pin.left - move, Math.min(target, pin.left + move));
+        }
+        pin.isShown = pin.visible[direction];
+        pin.element.classList.toggle("faded", !pin.isShown);
+        const labelHeight = pin.size[1];
+        const space = Math.max(0, y - top - labelHeight);
+        // When the mountain is tilted, there may be less space. Half of it is for the line.
+        const hover = Math.min((pin.isGuess ? HOVER_GUESS : HOVER) * labelHeight, space / 2);
+        pin.element.style.transform = translate(x, y - hover);
+        pin.label.style.transform = translate(pin.left, top - y + hover);
+        // slightly longer than necessary, so that there is no gap below the label
+        const line = Math.ceil(space - hover) + 1;
+        pin.element.style.setProperty("--line", `${line}px`);
+        if (pin.isGuess || pin.isShown) {
+          addObstacles(view, pin, { x, y, top, left: x + pin.left });
+        }
+      }
+    }
+
+    /** Shows or hides the names. */
+    function reveal(newValue) {
+      if (newValue === isRevealed) return;
+      isRevealed = newValue;
+      element.classList.toggle("revealed", isRevealed);
+      const view = last;
+      last = []; // to plan everything again
+      if (view.length) update(...view);
+    }
+
+    if (pins.length > 0) {
+      // Taps can also be a gesture, e.g. to turn the card. A link is the only element for
+      // which this is not the case in all versions of AnkiDroid and AnkiMobile.
+      const link = document.createElement("a");
+      link.href = "#";
+      link.draggable = false;
+      link.onclick = (event) => {
+        event.preventDefault();
+        reveal(true);
+      };
+      // Swipes can start here as well. They are handed over to the canvas, which then also
+      // receives everything that follows.
+      let start = null;
+      link.onpointerdown = (event) => (start = event);
+      link.onpointerup = () => (start = null);
+      link.onpointermove = ({ clientX, clientY }) => {
+        if (!start || Math.hypot(clientX - start.clientX, clientY - start.clientY) < MIN_SWIPE) {
+          return;
+        }
+        canvas.dispatchEvent(new PointerEvent("pointerdown", start));
+        start = null;
+      };
+      pins[0].label.appendChild(link);
+    }
+    return { element, update, reveal };
   }
 
   // --- viewer ----------------------------------------------------------------------------
@@ -688,9 +1077,9 @@
     });
   }
 
-  async function loadPatches(name) {
+  async function loadMountain(name, canvas) {
     const scene = await loadScene(name);
-    return Promise.all(
+    const patches = await Promise.all(
       scene.patches.map(async (patch) => {
         const mesh = createMesh(patch);
         return {
@@ -701,6 +1090,11 @@
         };
       }),
     );
+    const [{ points }] = patches;
+    const [{ grid, radius }] = scene.patches;
+    // older decks do not contain any peaks
+    const pins = createPins(scene.peaks || [], { points, grid, radius }, canvas);
+    return { patches, pins };
   }
 
   /**
@@ -715,6 +1109,7 @@
     /** The current mountain. */
     let name = null;
     let patches = null;
+    let pins = null;
     let camera = null;
     let lastFrame = 0;
     let isRunning = false;
@@ -761,6 +1156,7 @@
       if (now - lastFrame >= frameTime && updateCamera(elevation)) {
         lastFrame = now;
         renderer.draw(camera, heading);
+        pins.update(camera, heading, canvas.clientWidth, canvas.clientHeight);
         canvas.parentElement.classList.add("live");
         isRunning = isMoving; // otherwise, there is nothing to do until the next swipe
       }
@@ -779,11 +1175,11 @@
     function load(newName) {
       name = newName;
       patches = null;
-      loading = loadPatches(newName).then(
-        (newPatches) => {
+      loading = loadMountain(newName, canvas).then(
+        (mountain) => {
           // The next card may already be visible.
           if (name !== newName) return;
-          patches = newPatches;
+          ({ patches, pins } = mountain);
           camera = null;
           if (renderer) renderer.setPatches(patches);
         },
@@ -804,6 +1200,8 @@
         await loading;
         if (name !== newName || !container.isConnected) return;
         container.appendChild(canvas);
+        container.appendChild(pins.element);
+        pins.reveal(isAnswer());
         motion.start(newName);
         lastFrame = -Infinity;
         start();
@@ -811,9 +1209,25 @@
     };
   }
 
+  /** Whether this is the back of the card. */
+  function isAnswer() {
+    return document.getElementById("answer") !== null;
+  }
+
   if (typeof module !== "undefined") {
     // for tests
-    module.exports = { decodeHeights, createMesh, fitCamera, findOutline, cameraAxes, viewAt };
+    module.exports = {
+      decodeHeights,
+      createMesh,
+      fitCamera,
+      findOutline,
+      cameraAxes,
+      viewAt,
+      project,
+      isHidden,
+      placeLabel,
+      dropShort,
+    };
     return;
   }
 

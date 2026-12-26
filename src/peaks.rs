@@ -93,6 +93,38 @@ impl Peak {
     pub fn distance_to(&self, easting: i32, northing: i32) -> f64 {
         f64::from(self.easting - easting).hypot(f64::from(self.northing - northing))
     }
+
+    /// Distance to the closest higher peak in metres. Infinite for the highest one.
+    fn isolation(&self) -> f64 {
+        all()
+            .iter()
+            .filter(|peak| peak.altitude > self.altitude)
+            .map(|peak| peak.distance_to(self.easting, self.northing))
+            .fold(f64::INFINITY, f64::min)
+    }
+
+    /// The other peaks up to a distance in metres, starting with the most important one.
+    ///
+    /// The highest ones are not always worth knowing, as many of them are only a part of an
+    /// even higher mountain. That is why the isolation counts instead of the altitude, and
+    /// more so for main peaks.
+    pub fn neighbours(&self, distance: f64) -> Vec<&'static Peak> {
+        let mut neighbours: Vec<(f64, &Peak)> = all()
+            .iter()
+            .filter(|peak| peak.uuid != self.uuid)
+            .filter(|peak| peak.distance_to(self.easting, self.northing) < distance)
+            .map(|peak| {
+                let factor = match peak.kind {
+                    PeakKind::AlpinerGipfel => 5.0,
+                    PeakKind::Hauptgipfel => 2.0,
+                    PeakKind::Gipfel => 1.0,
+                };
+                (factor * peak.isolation(), peak)
+            })
+            .collect();
+        neighbours.sort_by(|(a, _), (b, _)| b.total_cmp(a));
+        neighbours.into_iter().map(|(_, peak)| peak).collect()
+    }
 }
 
 fn split_list(list: &'static str) -> impl Iterator<Item = &'static str> {
@@ -231,5 +263,28 @@ mod test {
         let niesen = find("Niesen", 2362);
         let distance = niesen.distance_to(niesen.easting + 300, niesen.northing - 400);
         assert_eq!(distance, 500.0);
+    }
+
+    #[test]
+    fn important_neighbours_come_first() {
+        let neighbours = |name, altitude, distance| {
+            let neighbours = find(name, altitude).neighbours(distance);
+            neighbours.iter().map(|p| p.name).collect::<Vec<_>>()
+        };
+        let eiger = neighbours("Eiger", 3967, 8000.0);
+        let position = |name| eiger.iter().position(|n| *n == name).unwrap();
+        assert!(!eiger.contains(&"Eiger"));
+        assert!(!eiger.contains(&"Finsteraarhorn"), "it is too far away");
+        assert_eq!(position("Jungfrau"), 0);
+        assert!(position("Mönch") < 4);
+        // belongs to the Jungfrau, even though it is higher than almost everything else
+        assert!(position("Wengen-Jungfrau") > 15);
+        // much lower, but nothing close to it is higher
+        assert!(position("Männlichen") < position("Wengen-Jungfrau"));
+
+        // there is only a single main peak here
+        let saentis = neighbours("Säntis", 2502, 5000.0);
+        assert_eq!(saentis[..3], ["Altmann", "Kronberg", "Hundstein"]);
+        assert!(neighbours("Napf", 1406, 2800.0).is_empty());
     }
 }

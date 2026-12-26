@@ -41,15 +41,29 @@ Ideas for later. The format of the cards was chosen with them in mind:
   as flat as on a map. A swipe either turns or tilts, but never both: thumbs move in an arc,
   which would tilt the mountain by an estimated 30° to 60° each time somebody turns it.
 
-- [ ] **Peak names on the picture.** Draw a line from the summit to its name, similar to
+- [x] **Peak names on the picture.** Draw a line from the summit to its name, similar to
   PeakFinder, but with the name blurred. Either click to reveal it and then grade
   yourself (default Anki behaviour), or type the name into a field. Can be extended to
   several peaks on one card.
 
-  Add the names and coordinates of the peaks in the area to the scene (`peaks::all()`
-  has all of them), project them like the vertex shader does, and place html elements
-  on top of the canvas. To know whether a summit is hidden, follow the line of sight
-  through the decoded heights. For typing, Anki has `{{type:Name}}`.
+  The question only shows a pin for the mountain itself, with its name blurred. After a click
+  on it, and on the answer, up to 8 other peaks have a name too (`createPins()` in
+  [viewer.js](../src/viewer/viewer.js)). The dots hover slightly above the summits, to not
+  hide the shape of the peaks.
+
+  - *Which peaks:* what counts is the distance to the closest higher one, and it counts more
+    for main peaks (`Peak::neighbours()` in [peaks.rs](../src/peaks.rs)). The type or the
+    altitude alone would mostly find minor summits next to a large one, as half of all peaks
+    are a "Hauptgipfel".
+  - *Where the names are:* the one to guess is at the top of the picture. Directly above the
+    summit, it took the space of the most important neighbour on 7 % of all cards, and on
+    25 % at the size of a phone. The others move to the side or disappear if there is not
+    enough space, or if their summit is hidden.
+  - *When they disappear* is decided in advance for all directions. Otherwise, every fifth
+    name would only be there for less than a second while the mountain turns.
+
+  What is left is typing the name, for which Anki has `{{type:Name}}`, and guessing several
+  peaks on one card.
 
 - [x] **Regional map on the back.** Show the national base map on the solution side, to
   deepen the understanding of where the mountain is.
