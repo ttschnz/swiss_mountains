@@ -1,237 +1,402 @@
-mod anki;
-mod swissalti3d;
-mod swissboundaries;
-mod swissimage;
-mod swissnames;
-mod terrain_viz;
-mod utils;
+use std::path::{Path, PathBuf};
 
-use std::env::current_dir;
-use std::fs;
-
-use crate::anki::create_deck;
-use crate::swissnames::get_peaks;
-use crate::terrain_viz::{compose_gif, create_mesh, prepare_data, render_mesh};
-
-use anyhow::Result;
-use env_logger::{fmt::TimestampPrecision, Builder};
-use log::info;
-use swissboundaries::{get_region, RegionType};
-use three_d::*;
-
-use clap::Parser;
+use anyhow::{bail, ensure, Context, Result};
+use clap::{ArgGroup, Parser};
 use clap_num::si_number;
+use env_logger::fmt::TimestampPrecision;
+use log::info;
 
+use swiss_mountains::anki::create_deck;
+use swiss_mountains::export::{export, required_tiles, Format, Settings};
+use swiss_mountains::files::slug;
+use swiss_mountains::peaks::{self, Peak, PeakKind, RegionType};
+use swiss_mountains::terrain::Resolution;
+use swiss_mountains::tiles::TileStore;
+
+/// Creates Anki decks to learn the names of Swiss mountains
 #[derive(Parser, Debug)]
-#[command(author, version, about, long_about = None)]
+#[command(version, about)]
+#[command(group(ArgGroup::new("selection").required(true).multiple(true)))]
 struct Cli {
-    #[arg(short='x', long="width", default_value_t=1000, value_parser=si_number::<u16>, help="Width of the exported gif in pixels")]
-    render_width: u16,
-    #[arg(short='y', long="height", default_value_t=1000, value_parser=si_number::<u16>,help="Height of the exported gif in pixels")]
-    render_height: u16,
-    #[arg(
-        short = 'r',
-        long = "region",
-        help = "Region name that should be processed",
-        conflicts_with_all = ["peak_x", "peak_y"]
-    )]
+    /// Only peaks in this region, e.g. Bern
+    #[arg(short = 'r', long = "region", group = "selection")]
     region_name: Option<String>,
-    #[arg(short='t', long="region-type", default_value_t=RegionType::Kantonsgebiet, help="Type of region", conflicts_with_all = ["peak_x", "peak_y"])]
+
+    /// Type of region (country, canton, district or municipality)
+    #[arg(short = 't', long, default_value_t = RegionType::Kantonsgebiet)]
     region_type: RegionType,
+
+    /// Only peaks whose name contains this
+    #[arg(long, group = "selection")]
+    name: Option<String>,
+
+    /// Only the peak which is closest to this LV95 east coordinate
     #[arg(
         long = "peak_x",
-        help = "X-coordinate of a single peak to render",
-        conflicts_with_all = ["region_name", "region_type"],
-        requires="peak_y"
+        group = "selection",
+        requires = "peak_y",
+        conflicts_with_all = ["region_name", "name"]
     )]
-    peak_x: Option<u32>,
-    #[arg(
-        long = "peak_y",
-        help = "Y-coordinate of a single peak to render",
-        conflicts_with_all = ["region_name", "region_type"],
-        requires="peak_x"
-    )]
-    peak_y: Option<u32>,
-    #[arg(
-        short = 's',
-        long = "sampling",
-        default_value_t = 500,
-        help = "Amount of points per dimension (mesh density)"
-    )]
-    sampling_size: usize,
-    #[arg(
-        long = "download_thread_count",
-        default_value_t = 10,
-        help = "Amount of threads allowed to download content at the same time"
-    )]
-    download_threads: usize,
-    #[arg(
-        short = 'n',
-        long = "batch_size",
-        help = "Amount of mountains that should be processed",
-        requires = "batch_index"
-    )]
+    peak_x: Option<i32>,
+
+    /// Only the peak which is closest to this LV95 north coordinate
+    #[arg(long = "peak_y", requires = "peak_x")]
+    peak_y: Option<i32>,
+
+    /// Only peaks of this type [default: all]
+    #[arg(long)]
+    kind: Vec<PeakKind>,
+
+    /// Number of mountains that should be processed at once
+    #[arg(short = 'n', long = "batch_size", requires = "batch_index")]
     batch_size: Option<usize>,
-    #[arg(
-        short = 'i',
-        long = "batch_index",
-        help = "Index of batch that should be processed (use with -n)",
-        requires = "batch_size"
-    )]
+
+    /// Index of the batch that should be processed, starting with 0
+    #[arg(short = 'i', long = "batch_index", requires = "batch_size")]
     batch_index: Option<usize>,
-    #[arg(short='l', long="log_level", help="Verbosity", default_value_t=log::LevelFilter::Info)]
-    log_level: log::LevelFilter,
-    #[arg(
-        short = 'o',
-        long = "offline",
-        help = "Prevent prefetch: this skips prefetch and works with the data we have",
-        default_value_t = false
-    )]
+
+    /// Only print the selected peaks
+    #[arg(long)]
+    list: bool,
+
+    /// What to put on the cards
+    #[arg(short, long, value_enum, default_value_t = Format::Viewer)]
+    format: Format,
+
+    /// Width of pictures in pixels
+    #[arg(short = 'x', long, default_value_t = 1000, value_parser = si_number::<u16>)]
+    width: u16,
+
+    /// Height of pictures in pixels
+    #[arg(short = 'y', long, default_value_t = 625, value_parser = si_number::<u16>)]
+    height: u16,
+
+    /// Number of points per dimension (mesh density)
+    #[arg(short, long, default_value_t = 500)]
+    sampling: u16,
+
+    /// Size of the aerial image on the terrain in pixels
+    #[arg(long, default_value_t = 1536, value_parser = si_number::<u16>)]
+    texture: u16,
+
+    /// Number of pictures of an animation
+    #[arg(long, default_value_t = 120)]
+    frames: u16,
+
+    /// Duration of a full turn in an animation
+    #[arg(long, default_value_t = 12.0)]
+    seconds: f32,
+
+    /// File to create [default: mountains_<region or name>.apkg]
+    #[arg(long)]
+    output: Option<PathBuf>,
+
+    /// Show the file in the file manager when done
+    #[arg(long)]
+    show: bool,
+
+    /// Where to keep downloaded data
+    #[arg(long = "cache_dir", default_value = "cache")]
+    cache_directory: PathBuf,
+
+    /// Where to keep the files for the cards. Existing ones are used again
+    #[arg(long = "render_dir", default_value = "renders")]
+    render_directory: PathBuf,
+
+    /// Do not download anything, only use what is there already
+    #[arg(short, long)]
     offline: bool,
+
+    /// Number of files to download at the same time
+    #[arg(long = "download_thread_count", default_value_t = 16)]
+    download_threads: usize,
+
+    /// Verbosity
+    #[arg(short = 'l', long = "log_level", default_value_t = log::LevelFilter::Info)]
+    log_level: log::LevelFilter,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    let cli = Cli::parse();
+/// The peaks to export, and how to call them.
+#[derive(Debug, PartialEq)]
+struct Selection {
+    peaks: Vec<&'static Peak>,
+    deck_name: String,
+    file_name: String,
+}
 
-    let mut region_name = String::new();
-    let mut region_type = RegionType::Kantonsgebiet;
+impl Cli {
+    fn select(&self) -> Result<Selection> {
+        let mut peaks: Vec<&Peak> = peaks::all()
+            .iter()
+            .filter(|peak| self.kind.is_empty() || self.kind.contains(&peak.kind))
+            .collect();
+        let mut deck_name = "Mountains".to_string();
+        let mut file_name = "mountains".to_string();
 
-    // --- Initialise logging
-    let mut builder = Builder::new();
-    builder.format_timestamp(Some(TimestampPrecision::Millis));
-    builder.filter_level(cli.log_level);
-    builder.init();
-
-    // --- headless GL context: singleton, cannot be created multiple times per program ---
-    let context = HeadlessContext::new()?;
-
-    let mut all_peaks = get_peaks();
-    let mut peaks_to_process = None;
-
-    let regiondb_conn =
-        swissboundaries::open_connection(swissboundaries::dump_db_to_tempfile()?).await?;
-
-    if let Some(peak_coords) = cli.peak_x.zip(cli.peak_y) {
-        region_name = get_region(peak_coords, RegionType::Kantonsgebiet, &regiondb_conn)
-            .await?
-            .get(0)
-            .ok_or(anyhow::Error::msg("Peak not in any region"))?
-            .to_owned();
-        region_type = RegionType::Kantonsgebiet;
-        all_peaks.sort_by_key(|peak| {
-            peak.distance_to(peak_coords.0.into(), peak_coords.1.into())
-                .round() as i64
-        });
-        let closest_peak = all_peaks
-            .first()
-            .ok_or(anyhow::Error::msg("No peak found at coordinates"))?
-            .to_owned();
-
-        peaks_to_process = Some(vec![closest_peak]);
-    } else if let Some(cli_region_name) = cli.region_name {
-        region_name = cli_region_name;
-        region_type = cli.region_type;
-
-        let mut filtered_peaks = Vec::new();
-        for peak in all_peaks {
-            if get_region(
-                (peak.easting, peak.northing),
-                cli.region_type,
-                &regiondb_conn,
-            )
-            .await?
-            .contains(&region_name)
-            {
-                filtered_peaks.push(peak);
+        if let (Some(x), Some(y)) = (self.peak_x, self.peak_y) {
+            let closest = peaks
+                .into_iter()
+                .min_by(|a, b| a.distance_to(x, y).total_cmp(&b.distance_to(x, y)))
+                .context("there are no such peaks")?;
+            if let Some(canton) = closest.regions(RegionType::Kantonsgebiet).next() {
+                deck_name += &format!("::{canton}");
             }
+            // not the name of the canton, to not replace the deck with all of its peaks
+            file_name += &format!("_{}", slug(closest.name));
+            peaks = vec![closest];
         }
-
-        peaks_to_process = match (cli.batch_index, cli.batch_size) {
-            (Some(batch_index), Some(batch_size)) => filtered_peaks
-                .chunks(batch_size)
-                .nth(batch_index)
-                .map(Vec::from),
-            _ => Some(filtered_peaks),
-        };
+        if let Some(region) = &self.region_name {
+            let region = find_region(region, self.region_type)?;
+            peaks.retain(|peak| peak.is_in(self.region_type, region));
+            deck_name += &format!("::{region}");
+            file_name += &format!("_{region}");
+        }
+        if let Some(name) = &self.name {
+            peaks.retain(|peak| peak.name_contains(name));
+            file_name += &format!("_{}", slug(name));
+        }
+        if let (Some(size), Some(index)) = (self.batch_size, self.batch_index) {
+            ensure!(size > 0, "batches can not be empty");
+            let batches = peaks.len().div_ceil(size);
+            peaks = match peaks.chunks(size).nth(index) {
+                Some(batch) => batch.to_vec(),
+                None => bail!(
+                    "there is no batch {index}, only 0 to {}",
+                    batches.max(1) - 1
+                ),
+            };
+            file_name += &format!("_{index}");
+        }
+        ensure!(!peaks.is_empty(), "there are no such peaks");
+        Ok(Selection {
+            peaks,
+            deck_name,
+            file_name: file_name + ".apkg",
+        })
     }
 
-    let anki_file_name = format!("mountains_{}.apkg", region_name);
-    let deck_name = format!("Mountains::{}", region_name);
-
-    if let Some(peaks_to_process) = peaks_to_process {
-        let gif_dir = current_dir()?.join("gifs").join(&region_name);
-        let mut file_list = vec![];
-        let mut peak_names = vec![];
-        info!(
-            "{} selected peaks in region {}.\n{}",
-            peaks_to_process.len(),
-            region_name,
-            peaks_to_process
-                .iter()
-                .map(|peak| peak.name.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
+    fn settings(&self) -> Result<Settings> {
+        ensure!(
+            self.width > 0 && self.height > 0,
+            "pictures can not be empty"
         );
-        for peak in peaks_to_process {
-            let gif_path = gif_dir.join(format!(
-                "{}_{}_{}_{}_{}.gif",
-                peak.name.to_lowercase(),
-                peak.easting,
-                peak.northing,
-                region_name,
-                region_type
-            ));
+        ensure!(self.sampling >= 10, "at least 10 points are necessary");
+        ensure!(self.texture > 0, "the aerial image can not be empty");
+        ensure!(self.frames > 0, "an animation needs at least one picture");
+        ensure!(
+            (0.1..=3600.0).contains(&self.seconds),
+            "the duration has to be between 0.1 s and one hour"
+        );
+        Ok(Settings {
+            format: self.format,
+            resolution: Resolution {
+                grid: self.sampling.into(),
+                texture: self.texture.into(),
+            },
+            width: self.width.into(),
+            height: self.height.into(),
+            frames: self.frames.into(),
+            seconds: self.seconds,
+        })
+    }
+}
 
-            if let Some(parent_dir) = gif_path.parent() {
-                let _ = fs::create_dir_all(parent_dir);
-            }
-            if !gif_path.exists() {
-                info!("preparing data for {}", peak.name);
-                let (altitude_data, image_data) = prepare_data(
-                    (peak.easting, peak.northing),
-                    (peak.altitude * 2) as u32,
-                    cli.sampling_size,
-                    cli.offline,
-                    cli.download_threads,
-                )
-                .await?;
+/// Finds the official spelling of a region.
+fn find_region(name: &str, region_type: RegionType) -> Result<&'static str> {
+    let names = peaks::region_names(region_type);
+    if let Some(region) = names
+        .iter()
+        .find(|n| n.to_lowercase() == name.to_lowercase())
+    {
+        return Ok(region);
+    }
+    let similar: Vec<&str> = names
+        .iter()
+        .filter(|region| slug(region).contains(&slug(name)))
+        .copied()
+        .collect();
+    match similar.as_slice() {
+        [] if names.len() > 200 => bail!("there are no peaks in a {region_type} called {name}"),
+        [] => bail!(
+            "there are no peaks in a {region_type} called {name}, only in {}",
+            names.into_iter().collect::<Vec<_>>().join(", ")
+        ),
+        [region] => Ok(region),
+        _ => bail!("{name} could be any of {}", similar.join(", ")),
+    }
+}
 
-                info!("creating mesh");
-                let mesh = create_mesh(altitude_data, image_data)?;
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    env_logger::Builder::new()
+        .format_timestamp(Some(TimestampPrecision::Millis))
+        .filter_level(cli.log_level)
+        // the libraries below only write what they receive
+        .filter_module("ureq", log::LevelFilter::Info)
+        .filter_module("ureq_proto", log::LevelFilter::Info)
+        .filter_module("rustls", log::LevelFilter::Info)
+        .init();
 
-                let mut raw_data = Vec::new();
-                for phi in 0..360 {
-                    info!("rendering mesh ({phi}/360)");
-                    let image = render_mesh(
-                        &mesh,
-                        10.0,
-                        phi as f64,
-                        (cli.render_width, cli.render_height),
-                        &context,
-                    )?;
-                    let dim = (image.width() as u16, image.height() as u16);
-                    raw_data.push((image.into_raw(), dim.0, dim.1));
-                }
-
-                info!("composing gif");
-                compose_gif(&mut raw_data, gif_path.as_path())?;
-            } else {
-                info!("gif for {} already exists ({:?})", peak.name, gif_path);
-            }
-            file_list.push(gif_path);
-            peak_names.push(peak.name);
+    let selection = cli.select()?;
+    if cli.list {
+        for peak in &selection.peaks {
+            print_peak(peak);
         }
-        info!("creating anki deck");
-
-        let anki_file_name = std::env::current_dir()?.join(anki_file_name);
-        create_deck(&file_list, &peak_names, &anki_file_name, &deck_name)?;
-
-        info!("done");
-        showfile::show_path_in_file_manager(anki_file_name.into_os_string());
+        return Ok(());
+    }
+    let settings = cli.settings()?;
+    let store = if cli.offline {
+        TileStore::offline(&cli.cache_directory)
     } else {
-        info!("No peaks in batch.");
+        TileStore::new(&cli.cache_directory, cli.download_threads)
+    };
+
+    info!(
+        "{} peaks for {}",
+        selection.peaks.len(),
+        selection.deck_name
+    );
+    store.fetch(required_tiles(&selection.peaks, &settings));
+    let cards = export(&selection.peaks, &store, &settings, &cli.render_directory);
+    ensure!(!cards.is_empty(), "all peaks failed");
+
+    let target = cli
+        .output
+        .as_deref()
+        .unwrap_or(Path::new(&selection.file_name));
+    create_deck(&selection.deck_name, &cards, target, &cli.render_directory)?;
+    let megabytes = target.metadata()?.len() as f64 / 1e6;
+    info!("created {} ({megabytes:.1} MB)", target.display());
+    if cli.show {
+        showfile::show_path_in_file_manager(std::path::absolute(target)?);
     }
 
+    let failed = selection.peaks.len() - cards.len();
+    ensure!(
+        failed == 0,
+        "{failed} peaks are missing in the deck, see above"
+    );
     Ok(())
+}
+
+fn print_peak(peak: &Peak) {
+    let names: Vec<&str> = std::iter::once(peak.name)
+        .chain(peak.other_names.iter().copied())
+        .collect();
+    println!(
+        "{} ({} m, {}/{}, {})",
+        names.join(" / "),
+        peak.altitude,
+        peak.easting,
+        peak.northing,
+        peak.regions(RegionType::Hoheitsgebiet)
+            .chain(peak.regions(RegionType::Kantonsgebiet))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    fn select(arguments: &str) -> Result<Selection> {
+        let arguments = arguments.split(' ').filter(|argument| !argument.is_empty());
+        Cli::try_parse_from(std::iter::once("test").chain(arguments))?.select()
+    }
+
+    #[test]
+    fn selects_regions() {
+        let bern = select("--region bern").unwrap();
+        assert_eq!(bern.deck_name, "Mountains::Bern");
+        assert_eq!(bern.file_name, "mountains_Bern.apkg");
+        assert!(bern.peaks.len() > 700);
+        assert!(bern.peaks.iter().any(|peak| peak.name == "Finsteraarhorn"));
+
+        let grindelwald = select("-r Grindelwald -t hoheitsgebiet").unwrap();
+        assert!(grindelwald.peaks.iter().any(|peak| peak.name == "Eiger"));
+        assert!(grindelwald.peaks.len() < 100);
+
+        let main = select("-r Bern --kind alpiner-gipfel --kind hauptgipfel").unwrap();
+        assert!(main.peaks.len() < bern.peaks.len());
+    }
+
+    #[test]
+    fn finds_regions_with_similar_names() {
+        let kantonsgebiet = RegionType::Kantonsgebiet;
+        assert_eq!(
+            find_region("GRAUBÜNDEN", kantonsgebiet).unwrap(),
+            "Graubünden"
+        );
+        assert_eq!(
+            find_region("Graubuenden", kantonsgebiet).unwrap(),
+            "Graubünden"
+        );
+        assert_eq!(find_region("gallen", kantonsgebiet).unwrap(), "St. Gallen");
+        let error = |name| find_region(name, kantonsgebiet).unwrap_err().to_string();
+        assert!(error("Appenzell").contains("Appenzell Ausserrhoden, Appenzell Innerrhoden"));
+        assert!(error("Wallis").contains("Valais"));
+    }
+
+    #[test]
+    fn selects_names() {
+        let peaks = select("--region Bern --name niesen").unwrap();
+        assert_eq!(peaks.peaks.len(), 2);
+        assert_eq!(peaks.file_name, "mountains_Bern_niesen.apkg");
+        // other names count as well
+        assert_eq!(
+            select("--name cervino").unwrap().peaks[0].name,
+            "Matterhorn"
+        );
+        assert!(select("--name xyz").is_err());
+    }
+
+    #[test]
+    fn selects_the_closest_peak() {
+        let niesen = select("--peak_x 2616300 --peak_y 1166200").unwrap();
+        assert_eq!(niesen.peaks.len(), 1);
+        assert_eq!(niesen.peaks[0].name, "Niesen");
+        assert_eq!(niesen.deck_name, "Mountains::Bern");
+        // must not replace the deck of the whole canton
+        assert_eq!(niesen.file_name, "mountains_niesen.apkg");
+    }
+
+    #[test]
+    fn splits_into_batches() {
+        let all = select("-r Uri").unwrap().peaks;
+        let mut batches = vec![];
+        for index in 0..all.len().div_ceil(50) {
+            let batch = select(&format!("-r Uri -n 50 -i {index}")).unwrap();
+            assert_eq!(batch.file_name, format!("mountains_Uri_{index}.apkg"));
+            batches.extend(batch.peaks);
+        }
+        assert_eq!(batches, all);
+        assert!(select("-r Uri -n 50 -i 1000").is_err());
+        assert!(select("-r Uri -n 0 -i 0").is_err());
+    }
+
+    #[test]
+    fn rejects_incomplete_arguments() {
+        assert!(select("").is_err());
+        assert!(select("--list").is_err());
+        assert!(select("--peak_x 2616300").is_err());
+        assert!(select("--peak_y 1166200").is_err());
+        assert!(select("--region Bern --peak_x 2616300 --peak_y 1166200").is_err());
+        assert!(select("--region Bern --batch_size 10").is_err());
+    }
+
+    #[test]
+    fn checks_settings() {
+        let settings = |arguments: &str| {
+            let arguments = arguments.split(' ');
+            let start = ["test", "--region", "Bern"].into_iter();
+            Cli::try_parse_from(start.chain(arguments))?.settings()
+        };
+        assert_eq!(settings("--texture 2k").unwrap().resolution.texture, 2000);
+        assert_eq!(settings("-f webp").unwrap().format, Format::Webp);
+        assert!(settings("--frames 0").is_err());
+        assert!(settings("--width 0").is_err());
+        assert!(settings("--sampling 1").is_err());
+        assert!(settings("--seconds nan").is_err());
+    }
 }

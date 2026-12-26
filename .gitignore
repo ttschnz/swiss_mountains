@@ -199,3 +199,5 @@ cython_debug/
 # Cache & Results
 cache
 gifs
+/renders
+/mountains*.apkg

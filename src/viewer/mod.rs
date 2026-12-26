@@ -133,7 +133,7 @@ mod test {
             };
             let points = numbers(&points);
             assert_eq!(points.len(), grid * grid * 3);
-            for (index, point) in points.chunks_exact(3).enumerate() {
+            for (index, point) in points.as_chunks::<3>().0.iter().enumerate() {
                 let (x, y) = patch.position(index / grid, index % grid);
                 assert!((point[0] - x).abs() < 0.01 && (point[1] - y).abs() < 0.01);
                 let height = patch.heights[index];

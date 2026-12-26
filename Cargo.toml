@@ -1,7 +1,9 @@
 [package]
 name = "swiss_mountains_rs"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
+description = "Creates Anki decks to learn the names of Swiss mountains"
+repository = "https://github.com/ttschnz/swiss_mountains"
 
 [lib]
 name = "swiss_mountains"
@@ -9,40 +11,23 @@ name = "swiss_mountains"
 [dependencies]
 anyhow = "1.0.99"
 base64 = "0.23"
-csv = "1.3.1"
-delaunator = "1.0.2"
+clap = { version = "4.5.50", features = ["derive"] }
+clap-num = "1.2.0"
 env_logger = "0.11.8"
 fast_image_resize = "6.2"
-genanki-rs = {version = "0.4.0", git="https://github.com/ttschnz/genanki-rs"}
-gif = "0.13.3"
-image = "0.25.8"
-kiddo = "5.2.2"
+genanki-rs = { version = "0.4.0", git = "https://github.com/ttschnz/genanki-rs" }
 log = "0.4.28"
-nalgebra = "0.33.2"
 rayon = "1.11.0"
-reqwest = { version = "0.12.23", features = [
-    "blocking",
-    "rustls-tls",
-], default-features = false }
-serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1"
-serial_test = "3.2.0"
 showfile = "0.1.1"
-three-d = { version = "0.18.2", features = ["headless"] }
-three-d-asset = { version = "0.9.2", features = ["gif", "png"] }
 tempfile = "3.23"
 tiff = "0.11.3"
-tokio = { version = "1.47.1", features = ["full", "macros", "sync"] }
-rusqlite = {version = "0.32.1", features = ["load_extension"]}
-tokio-rusqlite = {version= "0.6.0", features = ["bundled"]}
 ureq = { version = "3.6", default-features = false, features = ["rustls"] }
 webp = { version = "0.3.1", default-features = false }
 weezl = "0.1.12"
-yuv = "0.8.6"
-zip = "4.6.0"
-clap = { version = "4.5.50", features = ["derive"] }
-clap-num = "1.2.0"
 
 [dev-dependencies]
+# for examples/update_data.rs, and to check the created decks
 csv = "1.3.1"
 rusqlite = { version = "0.32.1", features = ["bundled"] }
+zip = { version = "0.5.12", default-features = false, features = ["deflate"] }

@@ -1,0 +1,303 @@
+//! Creates the files for the cards.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::thread;
+use std::time::Instant;
+
+use anyhow::Result;
+use clap::ValueEnum;
+use log::{debug, error, info};
+use rayon::prelude::*;
+
+use crate::anki::{self, Card};
+use crate::camera::Orbit;
+use crate::files::{fingerprint, slug, write_atomically};
+use crate::peaks::Peak;
+use crate::progress::Progress;
+use crate::render::render;
+use crate::terrain::{Area, Patch, Resolution};
+use crate::tiles::{TileRequest, TileStore};
+use crate::{viewer, webp};
+
+/// How much terrain is shown around a peak: the radius in metres per metre of altitude.
+const RADIUS_PER_ALTITUDE: i32 = 2;
+/// The compass direction of the first picture. The viewer starts with the same.
+const START_HEADING: f32 = 270.0;
+
+/// Quality of the compressed images, from 0 to 100.
+const TEXTURE_QUALITY: f32 = 75.0;
+const PICTURE_QUALITY: f32 = 80.0;
+const ANIMATION_QUALITY: f32 = 65.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Format {
+    /// Terrain that is drawn on the device (needs scripts and WebGL, otherwise there is
+    /// only a picture)
+    Viewer,
+    /// Animated image (works everywhere, but is about 6 times larger)
+    Webp,
+}
+
+/// Everything that has an influence on the content of the files.
+#[derive(Debug, Clone)]
+pub struct Settings {
+    pub format: Format,
+    pub resolution: Resolution,
+    /// Size of pictures in pixels.
+    pub width: usize,
+    pub height: usize,
+    /// Number of pictures of an animation.
+    pub frames: usize,
+    /// Duration of a whole turn in an animation.
+    pub seconds: f32,
+}
+
+impl Settings {
+    /// Identifies files that were created by this version with the same settings.
+    fn fingerprint(&self) -> String {
+        let version = env!("CARGO_PKG_VERSION");
+        format!("{:016x}", fingerprint(format!("{version} {self:?}")))[..8].to_string()
+    }
+}
+
+/// The part of the terrain which is shown for a peak.
+fn area(peak: &Peak) -> Area {
+    Area {
+        easting: peak.easting,
+        northing: peak.northing,
+        radius: RADIUS_PER_ALTITUDE * peak.altitude,
+    }
+}
+
+/// All tiles that are necessary to show these peaks.
+pub fn required_tiles(peaks: &[&Peak], settings: &Settings) -> Vec<TileRequest> {
+    let requests = peaks.iter().map(|peak| area(peak));
+    requests
+        .flat_map(|area| area.requests(settings.resolution))
+        .collect()
+}
+
+/// Creates the files for all peaks in the given directory, or uses the existing ones.
+///
+/// Returns the cards in the same order. Peaks that fail are reported and left out.
+pub fn export<'a>(
+    peaks: &[&'a Peak],
+    store: &TileStore,
+    settings: &Settings,
+    directory: &Path,
+) -> Vec<Card<'a>> {
+    let start = Instant::now();
+    let progress = Progress::new("exporting peaks", peaks.len());
+    let next = AtomicUsize::new(0);
+    let cards = Mutex::new(vec![]);
+    // Rayon would start with further peaks while one of them is waiting for something, so
+    // there could be any number of them in memory. That is why there are normal threads
+    // for the peaks, while everything that is parallel within a peak uses rayon.
+    let threads = thread::available_parallelism().map_or(4, usize::from);
+    thread::scope(|scope| {
+        for _ in 0..threads.min(peaks.len()) {
+            scope.spawn(|| loop {
+                let index = next.fetch_add(1, Ordering::Relaxed);
+                let Some(peak) = peaks.get(index) else { break };
+                match export_peak(peak, store, settings, directory) {
+                    Ok(card) => cards.lock().unwrap().push((index, card)),
+                    Err(error) => error!("{} is not possible: {error:#}", peak.name),
+                }
+                progress.step();
+            });
+        }
+    });
+    let mut cards = cards.into_inner().unwrap();
+    cards.sort_by_key(|(index, _)| *index);
+    info!(
+        "exported {} of {} peaks in {:.1} s",
+        cards.len(),
+        peaks.len(),
+        start.elapsed().as_secs_f32()
+    );
+    cards.into_iter().map(|(_, card)| card).collect()
+}
+
+fn export_peak<'a>(
+    peak: &'a Peak,
+    store: &TileStore,
+    settings: &Settings,
+    directory: &Path,
+) -> Result<Card<'a>> {
+    let name = format!(
+        "{}_{}_{}_{}",
+        slug(peak.name),
+        peak.easting,
+        peak.northing,
+        settings.fingerprint()
+    );
+    let file = |extension: &str| directory.join(format!("{name}.{extension}"));
+    let picture = file("webp");
+    let terrain = (settings.format == Format::Viewer).then(|| file("js"));
+    let view = anki::view(&picture, terrain.as_deref())?;
+    let media: Vec<PathBuf> = [Some(picture.clone()), terrain.clone()]
+        .into_iter()
+        .flatten()
+        .collect();
+    let card = Card { peak, view, media };
+    if card.media.iter().all(|path| path.is_file()) {
+        debug!("using the existing files of {}", peak.name);
+        return Ok(card);
+    }
+
+    let start = Instant::now();
+    let patch = Patch::load(store, area(peak), settings.resolution)?;
+    let loaded = Instant::now();
+    if let Some(terrain) = terrain {
+        write_atomically(&terrain, viewer::scene(&patch, TEXTURE_QUALITY)?.as_bytes())?;
+        write_atomically(&picture, &draw_picture(&patch, settings)?)?;
+    } else {
+        write_atomically(&picture, &draw_animation(&patch, settings)?)?;
+    }
+    debug!(
+        "{}: loaded in {:.0?}, exported in {:.0?}",
+        peak.name,
+        loaded - start,
+        loaded.elapsed()
+    );
+    Ok(card)
+}
+
+fn draw_picture(patch: &Patch, settings: &Settings) -> Result<Vec<u8>> {
+    let (width, height) = (settings.width, settings.height);
+    let view = Orbit::new(patch, width as f32 / height as f32).facing(START_HEADING);
+    webp::encode(
+        &render(patch, &view, width, height),
+        width,
+        height,
+        PICTURE_QUALITY,
+    )
+}
+
+fn draw_animation(patch: &Patch, settings: &Settings) -> Result<Vec<u8>> {
+    let (width, height) = (settings.width, settings.height);
+    let orbit = Orbit::new(patch, width as f32 / height as f32);
+    let frames = (0..settings.frames)
+        .into_par_iter()
+        .map(|frame| {
+            let turned = frame as f32 / settings.frames as f32;
+            let view = orbit.facing(START_HEADING - 360.0 * turned);
+            let picture = render(patch, &view, width, height);
+            webp::encode(&picture, width, height, ANIMATION_QUALITY)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let milliseconds = (settings.seconds * 1000.0 / settings.frames as f32).round() as u32;
+    webp::animation(&frames, width, height, milliseconds)
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use crate::peaks;
+    use crate::tiles::{synthetic, Tile};
+    use std::collections::BTreeSet;
+    use std::fs;
+    use std::time::SystemTime;
+
+    fn settings(format: Format) -> Settings {
+        Settings {
+            format,
+            resolution: Resolution {
+                grid: 30,
+                texture: 40,
+            },
+            width: 80,
+            height: 50,
+            frames: 3,
+            seconds: 1.5,
+        }
+    }
+
+    /// Two low peaks close to each other, to get along with few tiles, and one for which
+    /// there are none.
+    fn peaks() -> [&'static Peak; 3] {
+        let lowest = peaks::all().iter().min_by_key(|peak| peak.altitude);
+        let lowest = lowest.unwrap();
+        let neighbour = peaks::all()
+            .iter()
+            .filter(|peak| peak.uuid != lowest.uuid && peak.altitude < 1500)
+            .min_by_key(|peak| peak.distance_to(lowest.easting, lowest.northing) as i64);
+        let far_away = peaks::all().iter().find(|peak| peak.name == "Matterhorn");
+        [lowest, far_away.unwrap(), neighbour.unwrap()]
+    }
+
+    fn store(directory: &Path, settings: &Settings) -> TileStore {
+        let [first, _, second] = peaks();
+        let tiles: BTreeSet<Tile> = required_tiles(&[first, second], settings)
+            .iter()
+            .map(|request| request.tile)
+            .collect();
+        let height =
+            |e: f64, n: f64| (800.0 + (e / 500.0).sin() * 100.0 + (n / 300.0).cos()) as f32;
+        synthetic::store(directory, tiles, height, |_, _| [90, 120, 60])
+    }
+
+    #[test]
+    fn exports_all_peaks_that_are_possible() {
+        let directory = tempfile::tempdir().unwrap();
+        let settings = settings(Format::Viewer);
+        let store = store(&directory.path().join("cache"), &settings);
+        let target = directory.path().join("renders");
+        let cards = export(&peaks(), &store, &settings, &target);
+        // the one without tiles is left out, and the order stays the same
+        let uuids: Vec<_> = cards.iter().map(|card| card.peak.uuid).collect();
+        assert_eq!(uuids, [peaks()[0].uuid, peaks()[2].uuid]);
+        for card in &cards {
+            let [picture, terrain] = card.media.as_slice() else {
+                panic!("there should be two files");
+            };
+            assert!(fs::read(picture).unwrap().starts_with(b"RIFF"));
+            let terrain = fs::read_to_string(terrain).unwrap();
+            assert!(terrain.starts_with("window.swissMountainsScene="));
+        }
+        assert_eq!(fs::read_dir(&target).unwrap().count(), 4);
+
+        // nothing is done again
+        let modified = |card: &Card| -> SystemTime {
+            let metadata = fs::metadata(&card.media[0]).unwrap();
+            metadata.modified().unwrap()
+        };
+        let before = modified(&cards[0]);
+        let offline = TileStore::offline("does/not/exist");
+        let again = export(&peaks(), &offline, &settings, &target);
+        assert_eq!(again.len(), 2);
+        assert_eq!(modified(&again[0]), before);
+
+        // unless something else is requested
+        let mut other = settings.clone();
+        other.resolution.texture = 41;
+        assert!(export(&peaks(), &offline, &other, &target).is_empty());
+    }
+
+    #[test]
+    fn exports_animations() {
+        let directory = tempfile::tempdir().unwrap();
+        let settings = settings(Format::Webp);
+        let store = store(&directory.path().join("cache"), &settings);
+        let cards = export(&peaks()[..1], &store, &settings, directory.path());
+        let [animation] = cards[0].media.as_slice() else {
+            panic!("there should be only one file");
+        };
+        let animation = fs::read(animation).unwrap();
+        let animation = ::webp::AnimDecoder::new(&animation).decode().unwrap();
+        assert_eq!(animation.len(), 3);
+        assert_eq!(animation.get_frame(2).unwrap().get_time_ms(), 1500);
+        assert!(!cards[0].view.contains("source"));
+    }
+
+    #[test]
+    fn viewer_starts_with_the_same_picture() {
+        let heading = format!("const START_HEADING = {START_HEADING};");
+        assert!(viewer::SCRIPT.contains(&heading));
+        let [r, g, b] = crate::render::BACKGROUND;
+        let background = format!("const BACKGROUND = [{r} / 255, {g} / 255, {b} / 255];");
+        assert!(viewer::SCRIPT.contains(&background));
+    }
+}

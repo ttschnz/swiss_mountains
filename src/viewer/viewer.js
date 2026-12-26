@@ -446,21 +446,36 @@
       requestAnimationFrame(frame);
     }
 
-    return {
-      /** Shows the terrain with the given name in the element. */
-      async show(container, newName) {
-        if (!renderer) return;
-        if (newName !== name) {
-          name = newName;
-          patches = null;
-          const newPatches = await loadPatches(newName);
+    /** Resolves when the current mountain is ready. */
+    let loading = Promise.resolve();
+
+    function load(newName) {
+      name = newName;
+      patches = null;
+      loading = loadPatches(newName).then(
+        (newPatches) => {
           // The next card may already be visible.
           if (name !== newName) return;
           patches = newPatches;
           camera = null;
-          renderer.setPatches(patches);
-        }
-        if (!patches || !container.isConnected) return;
+          if (renderer) renderer.setPatches(patches);
+        },
+        (error) => {
+          if (name === newName) name = null; // so that it can be tried again
+          throw error;
+        },
+      );
+    }
+
+    return {
+      /** Shows the terrain with the given name in the element. */
+      async show(container, newName) {
+        if (!renderer) return;
+        // It may still be loading if the same card is shown twice in a row, which Anki does
+        // for the first one. So this always has to wait, even if there is nothing to load.
+        if (newName !== name) load(newName);
+        await loading;
+        if (name !== newName || !container.isConnected) return;
         container.appendChild(canvas);
         startTime = getStartTime(newName);
         lastFrame = -Infinity;

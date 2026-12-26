@@ -41,8 +41,8 @@ pub fn image(bytes: &[u8], detail: Detail) -> Result<Vec<u8>> {
     match color {
         ColorType::RGB(8) => {}
         ColorType::YCbCr(8) => {
-            for pixel in pixels.chunks_exact_mut(3) {
-                pixel.copy_from_slice(&ycbcr_to_rgb(pixel[0], pixel[1], pixel[2]));
+            for pixel in pixels.as_chunks_mut().0 {
+                *pixel = ycbcr_to_rgb(*pixel);
             }
         }
         other => bail!("unexpected color type {other:?}"),
@@ -138,10 +138,9 @@ impl<'a> Image<'a> {
 }
 
 /// Conversion according to ITU-R BT.601, as used by JPEG.
-fn ycbcr_to_rgb(y: u8, cb: u8, cr: u8) -> [u8; 3] {
-    let y = f32::from(y);
-    let cb = f32::from(cb) - 128.0;
-    let cr = f32::from(cr) - 128.0;
+fn ycbcr_to_rgb(color: [u8; 3]) -> [u8; 3] {
+    let [y, cb, cr] = color.map(f32::from);
+    let (cb, cr) = (cb - 128.0, cr - 128.0);
     // the conversion with `as` saturates
     [
         (y + 1.402 * cr + 0.5) as u8,
@@ -176,8 +175,8 @@ mod test {
     fn decodes_heights_with_small_last_tile() {
         let heights = heights(LAKE, Detail::Overview).unwrap();
         for (row, column, expected) in [
-            (0, 0, 640.95258),
-            (0, 249, 557.66333),
+            (0, 0, 640.952_6),
+            (0, 249, 557.663_3),
             (127, 128, 557.66296),
             (128, 127, 557.66296),
             (249, 249, 557.65985),
@@ -223,8 +222,8 @@ mod test {
 
     #[test]
     fn converts_colors() {
-        assert_eq!(ycbcr_to_rgb(0, 128, 128), [0, 0, 0]);
-        assert_eq!(ycbcr_to_rgb(255, 128, 128), [255, 255, 255]);
-        assert_eq!(ycbcr_to_rgb(76, 85, 255), [254, 0, 0]);
+        assert_eq!(ycbcr_to_rgb([0, 128, 128]), [0, 0, 0]);
+        assert_eq!(ycbcr_to_rgb([255, 128, 128]), [255, 255, 255]);
+        assert_eq!(ycbcr_to_rgb([76, 85, 255]), [254, 0, 0]);
     }
 }
