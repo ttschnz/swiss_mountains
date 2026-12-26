@@ -282,7 +282,7 @@
    * `coordinates` are their positions on the image, from 0 to 1. Counterpart of
    * src/surroundings.rs, which contains more explanations.
    */
-  function createSurroundings({ radius, rings, sectors, base, step, heights, overlap }) {
+  function createSurroundings({ radius, rings, sectors, base, step, heights, overlap, fade }) {
     const [first, last] = radius;
     const values = decodeBase64(heights);
     // Each line of points is a ring, except for the first one, where the wall ends. The first
@@ -303,7 +303,8 @@
           : base + step * values[ring * sectors + (sector % sectors)];
         points.set([x, y, altitude, base + step * values[sector % sectors]], 4 * index);
         const column = overlap + ((1 - 2 * overlap) * sector) / sectors;
-        coordinates.set([column, ring / rings], 2 * index);
+        const row = Math.log(distance / fade) / Math.log(last / fade);
+        coordinates.set([column, row], 2 * index);
         if (line < lines - 1 && sector < sectors) {
           const [a, b, c, d] = [index, index + 1, index + sectors + 1, index + sectors + 2];
           triangles.set([a, b, c, b, d, c], count);
@@ -425,40 +426,6 @@
       );
     }`;
 
-  const VERTEX_SHADER = `
-    attribute vec3 point;
-    uniform float radius, bottom, top;
-    varying vec2 position; // on the texture, from 0 to 1
-    varying float height; // from 0 at the bottom to 1 at the highest point
-    ${PROJECTION}
-    void main() {
-      gl_Position = project(point);
-      position = 0.5 + vec2(point.x, -point.y) / (2.0 * radius);
-      height = (point.z - bottom) / (top - bottom);
-    }`;
-
-  const FRAGMENT_SHADER = `
-    precision highp float;
-    uniform sampler2D image;
-    uniform bool isWall;
-    varying vec2 position;
-    varying float height;
-    void main() {
-      vec3 wall = mix(vec3(${WALL[0]}), vec3(${WALL[1]}), height) / 255.0;
-      gl_FragColor = vec4(isWall ? wall : texture2D(image, position).rgb, 1.0);
-    }`;
-
-  const SKY_VERTEX_SHADER = `
-    attribute vec2 position; // in the picture, from -1 to 1
-    uniform vec3 right, up, forward;
-    uniform vec2 extent;
-    uniform float shift;
-    varying vec3 direction;
-    void main() {
-      gl_Position = vec4(position, 1.0, 1.0); // behind everything else
-      direction = forward + position.x * extent.x * right + (position.y * extent.y + shift) * up;
-    }`;
-
   /** Counterpart of src/sky.rs, which contains more explanations. */
   const SKY_COLOR = `
     uniform vec3 sun; // its direction
@@ -474,6 +441,74 @@
       return 1.0 - exp(-light);
     }`;
 
+  /** What the shaders need to draw something with the image of the surroundings. */
+  const BLURRED_VARYINGS = `
+    varying vec3 direction; // from the camera
+    varying float haze; // increases linearly from 0 to 1
+  `;
+  const BLURRED_POSITION = `
+      direction = vec3(visible.xy, visible.z - target) + distance * forward;
+      haze = (gl_Position.w / radius - 1.8) / 8.0;`;
+  const BLURRED_COLOR = `
+    uniform sampler2D blurredImage;
+    ${BLURRED_VARYINGS}
+    ${SKY_COLOR}
+    vec3 blurredColor(vec2 position) {
+      float clear = 1.0 - clamp(haze, 0.0, 1.0);
+      vec3 color = texture2D(blurredImage, position).rgb;
+      return mix(skyColor(direction), color, clear * clear * clear);
+    }`;
+
+  const VERTEX_SHADER = `
+    attribute vec3 point;
+    uniform float radius, bottom, top;
+    varying vec2 position; // on the texture, from 0 to 1
+    varying float height; // from 0 at the bottom to 1 at the highest point
+    ${BLURRED_VARYINGS}
+    ${PROJECTION}
+    void main() {
+      vec3 visible = point;
+      gl_Position = project(visible);
+      ${BLURRED_POSITION}
+      position = 0.5 + vec2(point.x, -point.y) / (2.0 * radius);
+      height = (point.z - bottom) / (top - bottom);
+    }`;
+
+  const FRAGMENT_SHADER = `
+    precision highp float;
+    uniform sampler2D image;
+    uniform bool isWall;
+    uniform float radius, overlap;
+    // Where the terrain starts to turn into the surroundings, where it ends, and where they end.
+    uniform vec3 distances;
+    varying vec2 position;
+    varying float height;
+    ${BLURRED_COLOR}
+    /** Counterpart of Surroundings::fade_at in src/surroundings.rs. */
+    vec3 fade(vec3 color) {
+      vec2 p = vec2(position.x - 0.5, 0.5 - position.y) * 2.0 * radius;
+      float away = max(length(p), distances.x);
+      float turn = fract(atan(p.x, p.y) / ${2 * Math.PI});
+      float row = log(away / distances.x) / log(distances.z / distances.x);
+      vec3 blurred = blurredColor(vec2(mix(overlap, 1.0 - overlap, turn), row));
+      return mix(color, blurred, smoothstep(distances.x, distances.y, away));
+    }
+    void main() {
+      vec3 wall = mix(vec3(${WALL[0]}), vec3(${WALL[1]}), height) / 255.0;
+      gl_FragColor = vec4(isWall ? wall : fade(texture2D(image, position).rgb), 1.0);
+    }`;
+
+  const SKY_VERTEX_SHADER = `
+    attribute vec2 position; // in the picture, from -1 to 1
+    uniform vec3 right, up, forward;
+    uniform vec2 extent;
+    uniform float shift;
+    varying vec3 direction;
+    void main() {
+      gl_Position = vec4(position, 1.0, 1.0); // behind everything else
+      direction = forward + position.x * extent.x * right + (position.y * extent.y + shift) * up;
+    }`;
+
   const SKY_FRAGMENT_SHADER = `
     precision highp float;
     varying vec3 direction;
@@ -487,8 +522,7 @@
     attribute vec2 coordinate;
     uniform float radius, border; // of the terrain
     varying vec2 position; // on the image, from 0 to 1
-    varying vec3 direction;
-    varying float haze; // increases linearly from 0 to 1
+    ${BLURRED_VARYINGS}
     ${PROJECTION}
     /**
      * Mountains between the camera and the terrain are lowered, so they do not hide it.
@@ -506,21 +540,15 @@
       vec3 visible = vec3(point.xy, visibleAltitude());
       gl_Position = project(visible);
       position = coordinate;
-      direction = vec3(visible.xy, visible.z - target) + distance * forward;
-      haze = (gl_Position.w / radius - 1.8) / 8.0;
+      ${BLURRED_POSITION}
     }`;
 
   const SURROUNDINGS_FRAGMENT_SHADER = `
     precision highp float;
-    uniform sampler2D image;
     varying vec2 position;
-    varying vec3 direction;
-    varying float haze;
-    ${SKY_COLOR}
+    ${BLURRED_COLOR}
     void main() {
-      float clear = 1.0 - clamp(haze, 0.0, 1.0);
-      vec3 color = texture2D(image, position).rgb;
-      gl_FragColor = vec4(mix(skyColor(direction), color, clear * clear * clear), 1.0);
+      gl_FragColor = vec4(blurredColor(position), 1.0);
     }`;
 
   /** Returns a program and the locations of its uniforms, or null if that is not possible. */
@@ -589,9 +617,11 @@
       return texture;
     }
 
-    function uploadSurroundings({ radius, points, coordinates, triangles, image }) {
+    function uploadSurroundings({ radius, fade, overlap, points, coordinates, triangles, image }) {
       return {
         border: radius[0],
+        distances: [fade, ...radius],
+        overlap,
         count: triangles.length,
         points: createBuffer(gl.ARRAY_BUFFER, points),
         coordinates: createBuffer(gl.ARRAY_BUFFER, coordinates),
@@ -675,6 +705,14 @@
         const axes = cameraAxes(heading, camera.elevation);
         use(terrainProgram, camera, axes);
         const { uniforms } = terrainProgram;
+        // without surroundings, the terrain never reaches the distance at which they start
+        gl.uniform3fv(uniforms.distances, surroundings ? surroundings.distances : [1e8, 2e8, 4e8]);
+        gl.uniform1f(uniforms.overlap, surroundings ? surroundings.overlap : 0);
+        gl.uniform3fv(uniforms.sun, sun);
+        gl.uniform1i(uniforms.blurredImage, 1);
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_2D, surroundings ? surroundings.texture : null);
+        gl.activeTexture(gl.TEXTURE0);
         for (const { patch, points, triangles, texture } of uploads) {
           gl.uniform1f(uniforms.radius, patch.radius);
           gl.uniform1f(uniforms.bottom, patch.bottom);
@@ -1355,6 +1393,8 @@
       surroundings: surroundings && {
         ...createSurroundings(surroundings),
         radius: surroundings.radius,
+        fade: surroundings.fade,
+        overlap: surroundings.overlap,
         image: await loadImage(surroundings.image),
       },
       sun: sun || DEFAULT_SUN,

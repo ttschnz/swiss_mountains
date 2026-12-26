@@ -97,6 +97,7 @@ pub fn scene(
             "sectors": surroundings::SECTORS,
             "base": surroundings.base,
             "step": surroundings.step,
+            "fade": surroundings.fade,
             "heights": BASE64_STANDARD.encode(&surroundings.heights),
             "image": data_url(&image),
             "overlap": surroundings::OVERLAP,

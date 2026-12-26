@@ -176,6 +176,17 @@ impl Canvas {
         for row in (0..self.height).step_by(SAMPLES[1]) {
             let sky = self.sky(scene.sky, view, row);
             for column in (0..self.width).step_by(SAMPLES[0]) {
+                const STEP: usize = SAMPLES[0] * SKY_STEP;
+                let [a, b] = [0, 1].map(|offset| sky[column / STEP + offset]);
+                let share = (column % STEP) as f32 / STEP as f32;
+                let sky = [0, 1, 2].map(|i| (a[i] + share * (b[i] - a[i])) * 65536.0);
+                // the color of the surroundings at a position on their image
+                let blurred_color = |position: [u16; 2], nearness: f32| {
+                    let color =
+                        image_color(&surroundings.image, surroundings::IMAGE_SIZE, position);
+                    let haze = sky::haze(1.0 / (nearness * scene.mesh.radius));
+                    [0, 1, 2].map(|i| color[i] as f32 + haze * (sky[i] - color[i] as f32))
+                };
                 let mut sum = [COUNT << 15; 3]; // rounds to the nearest value
                 let mut rest = COUNT;
                 let mut blurred = None;
@@ -185,7 +196,18 @@ impl Canvas {
                     for index in start..start + SAMPLES[0] {
                         if self.nearness[index] > 0.0 {
                             let position = self.position[index];
-                            let color = image_color(&patch.texture, texture_size, position);
+                            let mut color = image_color(&patch.texture, texture_size, position);
+                            let [x, y] = position.map(|value| {
+                                (f32::from(value) / 32768.0 - 1.0) * scene.mesh.radius
+                            });
+                            if let Some((share, position)) = surroundings.fade_at(x, -y) {
+                                let position = position.map(|value| (value * 65536.0) as u16);
+                                let blurred = blurred_color(position, self.nearness[index]);
+                                color = [0, 1, 2].map(|i| {
+                                    let color = color[i] as f32;
+                                    (color + share * (blurred[i] - color)) as u32
+                                });
+                            }
                             sum = [0, 1, 2].map(|channel| sum[channel] + color[channel]);
                             rest -= 1;
                         } else if self.nearness[index] < 0.0 {
@@ -195,19 +217,11 @@ impl Canvas {
                     }
                 }
                 if rest > 0 {
-                    const STEP: usize = SAMPLES[0] * SKY_STEP;
-                    let [a, b] = [0, 1].map(|offset| sky[column / STEP + offset]);
-                    let share = (column % STEP) as f32 / STEP as f32;
-                    let sky = [0, 1, 2].map(|i| (a[i] + share * (b[i] - a[i])) * 65536.0);
                     if let Some(index) = blurred {
                         // the surroundings are so blurred that one sample is enough
-                        let position = self.position[index];
-                        let color =
-                            image_color(&surroundings.image, surroundings::IMAGE_SIZE, position);
-                        let haze = sky::haze(-1.0 / (self.nearness[index] * scene.mesh.radius));
+                        let color = blurred_color(self.position[index], -self.nearness[index]);
                         for i in 0..3 {
-                            let color = color[i] as f32 + haze * (sky[i] - color[i] as f32);
-                            sum[i] += blurred_count * color as u32;
+                            sum[i] += blurred_count * color[i] as u32;
                         }
                         rest -= blurred_count;
                     }
@@ -375,8 +389,8 @@ mod test {
         let row = ((1.0 - y) / 2.0 * HEIGHT as f32) as usize;
         let row = &pixels[row * WIDTH..][..WIDTH];
         assert!(is_outside(row[WIDTH / 2]));
-        assert_eq!(row[WIDTH / 6], RED);
-        assert_eq!(row[WIDTH - WIDTH / 6], RED);
+        assert_eq!(row[WIDTH / 4], RED);
+        assert_eq!(row[WIDTH - WIDTH / 4], RED);
         // apart from the hole, there must not be any gaps
         for row in pixels.chunks(WIDTH) {
             let transitions = row.windows(2).filter(|w| (w[0] == RED) != (w[1] == RED));

@@ -1,6 +1,6 @@
 [package]
 name = "swiss_mountains_rs"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
 rust-version = "1.89"
 description = "Creates Anki decks to learn the names of Swiss mountains"

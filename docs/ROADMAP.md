@@ -92,7 +92,15 @@ Ideas for later. The format of the cards was chosen with them in mind:
   more blurred with the distance, and disappear in haze. With the detailed tiles, this would
   be a download of 1.4 GB for the Niesen. Instead, two coarse images of Switzerland and the
   countries around it are part of the program, which are 2 MB together. Mountains between the
-  camera and the terrain are lowered while drawing, so they never hide it.
+  camera and the terrain are lowered while drawing, so they never hide it. The outer 15 % of the
+  terrain fade into the colors of the surroundings, so there is no visible border.
+
+- [ ] **Soft ridges.** The surroundings are blurred, but the outlines of their mountains are
+  still sharp. They could be drawn separately, blurred more with the distance, and combined with
+  the terrain. The ones in front of it need a soft edge that overlaps it.
+
+- [ ] **Lens flare.** Subtle circles on the line from the sun through the center of the picture.
+  They have to disappear when the sun is hidden or outside of the picture.
 
 - [ ] **Panorama view.** Switch from orbiting around a peak to the view *from* that peak.
   Advanced: needs terrain far beyond the current radius.

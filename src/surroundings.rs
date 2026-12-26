@@ -44,6 +44,12 @@ pub const OVERLAP: f32 = 16.0 / 544.0;
 pub const REACH: f32 = 8.0;
 /// The part of the radius on which the heights change from the detailed to the coarse ones.
 const TRANSITION: f32 = 0.25;
+/// Where the terrain starts to turn into the surroundings, as a multiple of the radius of the
+/// first ring. The image of the surroundings starts there too.
+const FADE_START: f32 = 0.85;
+/// The heights are averaged over an area with this width, as a multiple of the distance from
+/// the center. So the mountains get softer towards the horizon.
+const SOFTNESS: f32 = 0.12;
 /// How far the wall below the first ring reaches below the lowest point, as a multiple of the
 /// radius of this ring.
 const WALL_HEIGHT: f32 = 0.02;
@@ -111,7 +117,10 @@ pub struct Surroundings {
     pub heights: Vec<u8>,
     pub base: f32,
     pub step: f32,
-    /// RGB values. A row of pixels corresponds to a ring, in the same order.
+    /// The radius at which the terrain starts to turn into the surroundings, in metres.
+    pub fade: f32,
+    /// RGB values. A row of pixels corresponds to a ring, in the same order. The first one is at
+    /// the radius `fade`, and the last one at the last ring.
     pub image: Vec<u8>,
 }
 
@@ -130,8 +139,7 @@ impl Surroundings {
         let heights = (0..(RINGS + 1) * SECTORS).map(|index| {
             let (ring, sector) = (index / SECTORS, index % SECTORS);
             let part_of_rings = ring as f32 / RINGS as f32;
-            let [x, y] = position(radius, sector as f32 / SECTORS as f32, part_of_rings);
-            let height = height(center[0] + f64::from(x), center[1] + f64::from(y));
+            let height = soft_height(center, sector, ring_radius(radius, part_of_rings));
             let distance = ring_radius(radius, part_of_rings) / mesh.radius;
             let t = ((distance - 1.0) / TRANSITION).clamp(0.0, 1.0);
             mix(border[sector], height, t * t * (3.0 - 2.0 * t))
@@ -141,6 +149,7 @@ impl Surroundings {
         let highest = heights.iter().copied().fold(f32::NEG_INFINITY, f32::max);
         let step = (highest - lowest).max(1.0) / 255.0;
 
+        let fade = FADE_START * mesh.border;
         // Every pixel is the average of 2 x 2 places, as it stands for a large area.
         let [width, height] = IMAGE_SIZE;
         let directions: Vec<(f32, f32)> = (0..2 * width)
@@ -152,8 +161,8 @@ impl Surroundings {
             .collect();
         let mut image = Vec::with_capacity(3 * width * height);
         for row in 0..height {
-            let distances =
-                [0.25, 0.75].map(|y| ring_radius(radius, (row as f32 + y) / height as f32));
+            let distances = [0.25, 0.75]
+                .map(|y| ring_radius([fade, radius[1]], (row as f32 + y) / height as f32));
             for directions in directions.as_chunks::<2>().0 {
                 let mut sum = [0.0; 3];
                 for distance in distances {
@@ -174,8 +183,30 @@ impl Surroundings {
                 .collect(),
             base: lowest,
             step,
+            fade,
             image,
         }
+    }
+
+    /// The position on the image from 0 to 1.
+    fn on_image(&self, part_of_turn: f32, distance: f32) -> [f32; 2] {
+        let row = (distance / self.fade).ln() / (self.radius[1] / self.fade).ln();
+        [mix(OVERLAP, 1.0 - OVERLAP, part_of_turn), row]
+    }
+
+    /// How much the terrain has already turned into the surroundings, from 0 to 1, and which
+    /// position on the image it has. Nothing if it is too far inside.
+    pub fn fade_at(&self, x: f32, y: f32) -> Option<(f32, [f32; 2])> {
+        let distance = x.hypot(y);
+        if distance <= self.fade {
+            return None;
+        }
+        let t = ((distance - self.fade) / (self.radius[0] - self.fade)).min(1.0);
+        let part_of_turn = (x.atan2(y) / TAU).rem_euclid(1.0);
+        Some((
+            t * t * (3.0 - 2.0 * t),
+            self.on_image(part_of_turn, distance),
+        ))
     }
 
     /// The corners of all triangles in a view, in counterclockwise order when seen from above.
@@ -201,7 +232,7 @@ impl Surroundings {
                 _ => altitude(ring, sector),
             };
             let z = view.visible_altitude([x, y, z], altitude(0, sector), self.radius[0]);
-            let on_image = [mix(OVERLAP, 1.0 - OVERLAP, part_of_turn), part_of_rings];
+            let on_image = self.on_image(part_of_turn, ring_radius(self.radius, part_of_rings));
             ([x, y, z], on_image)
         };
         (0..(RINGS + 1) * SECTORS).flat_map(move |index| {
@@ -211,6 +242,20 @@ impl Surroundings {
             [[a, b, c], [b, d, c]]
         })
     }
+}
+
+/// The average altitude around a point of a ring, see [SOFTNESS].
+fn soft_height(center: [f64; 2], sector: usize, distance: f32) -> f32 {
+    const COUNT: usize = 7;
+    let offset = |index: usize| ((index as f32 + 0.5) / COUNT as f32 - 0.5) * SOFTNESS;
+    let mut sum = 0.0;
+    for index in 0..COUNT * COUNT {
+        let (sin, cos) = (TAU * sector as f32 / SECTORS as f32 + offset(index % COUNT)).sin_cos();
+        let distance = distance * (1.0 + offset(index / COUNT));
+        let [x, y] = [sin, cos].map(|value| f64::from(distance * value));
+        sum += height(center[0] + x, center[1] + y);
+    }
+    sum / (COUNT * COUNT) as f32
 }
 
 /// The position relative to the center. A turn starts in the north and is clockwise.
@@ -309,9 +354,19 @@ mod test {
         };
         for part_of_turn in [0.0, 0.1, 0.35, 0.5, 0.8] {
             let [x, y] = position(surroundings.radius, part_of_turn, 1.0);
-            let expected = height(2_600_000.0 + f64::from(x), 1_200_000.0 + f64::from(y));
+            // the average of 3.8 x 3.8 km
+            let offsets = || (-9..=9).map(|step| f64::from(step) * 200.0);
+            let heights = offsets().flat_map(|east| {
+                offsets().map(move |north| {
+                    height(
+                        2_600_000.0 + f64::from(x) + east,
+                        1_200_000.0 + f64::from(y) + north,
+                    )
+                })
+            });
+            let expected = heights.sum::<f32>() / 361.0;
             let actual = point(part_of_turn);
-            assert!((actual - expected).abs() < 10.0, "{actual} != {expected}");
+            assert!((actual - expected).abs() < 50.0, "{actual} != {expected}");
         }
     }
 
