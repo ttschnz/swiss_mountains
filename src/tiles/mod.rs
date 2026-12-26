@@ -99,7 +99,7 @@ struct DatasetInfo {
     /// How much of a file has to be downloaded to get the overview. The largest one
     /// in a sample of 400 files needed 266 KB and 48 KB respectively. If this should
     /// ever be too short, the whole file is downloaded instead.
-    overview_bytes: usize,
+    overview_bytes: u64,
     years: LazyLock<YearMap>,
 }
 

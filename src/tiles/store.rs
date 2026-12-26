@@ -1,24 +1,13 @@
 //! Download and local storage of tiles.
 
-use std::fs;
-use std::io::ErrorKind;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::thread;
-use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, bail, Context, Result};
-use log::{debug, info, warn};
+use anyhow::{Context, Result};
+use log::{debug, info};
 
 use super::{decode, Dataset, Detail, Tile};
+use crate::download::{self, Downloader, Failure};
 use crate::files::write_atomically;
-use crate::progress::Progress;
-
-const BASE_URL: &str = "https://data.geo.admin.ch";
-/// Give up on a tile after this many attempts.
-const ATTEMPTS: u32 = 5;
-/// The files are about 1 MB. This only protects from running out of memory.
-const MAX_FILE_SIZE: u64 = 50_000_000;
 
 /// A tile in a certain resolution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -38,25 +27,12 @@ pub struct TileStore {
     downloader: Option<Downloader>,
 }
 
-struct Downloader {
-    agent: ureq::Agent,
-    base_url: String,
-    threads: usize,
-    retry_delay: Duration,
-}
-
-/// Whether it makes sense to try again.
-enum Failure {
-    Temporary(anyhow::Error),
-    Permanent(anyhow::Error),
-}
-
 impl TileStore {
     /// A store that downloads up to `threads` files at the same time.
     pub fn new(directory: impl Into<PathBuf>, threads: usize) -> Self {
         Self {
             directory: directory.into(),
-            downloader: Some(Downloader::new(BASE_URL, threads)),
+            downloader: Some(Downloader::new(threads)),
         }
     }
 
@@ -90,52 +66,10 @@ impl TileStore {
             return;
         }
 
-        let start = Instant::now();
         info!("downloading {} of {requested} tiles", missing.len());
-        let progress = Progress::new("downloading tiles", missing.len());
-        let next = AtomicUsize::new(0);
-        let bytes = AtomicUsize::new(0);
-        let failures = AtomicUsize::new(0);
-        let failures_in_a_row = AtomicUsize::new(0);
-        // if nothing works anymore, there is no point in trying the remaining ones
-        let is_hopeless =
-            || failures_in_a_row.load(Ordering::Relaxed) >= 2 * downloader.threads.max(5);
-        thread::scope(|scope| {
-            for _ in 0..downloader.threads.min(missing.len()) {
-                scope.spawn(|| {
-                    while let Some(request) = missing.get(next.fetch_add(1, Ordering::Relaxed)) {
-                        if is_hopeless() {
-                            break;
-                        }
-                        match self.download(downloader, request) {
-                            Ok(size) => {
-                                bytes.fetch_add(size, Ordering::Relaxed);
-                                failures_in_a_row.store(0, Ordering::Relaxed);
-                            }
-                            Err(error) => {
-                                warn!("{error:#}");
-                                failures.fetch_add(1, Ordering::Relaxed);
-                                failures_in_a_row.fetch_add(1, Ordering::Relaxed);
-                            }
-                        }
-                        progress.step();
-                    }
-                });
-            }
+        downloader.run("downloading tiles", &missing, |request| {
+            self.download(downloader, request)
         });
-
-        if is_hopeless() {
-            warn!("too many downloads failed in a row, skipping the remaining ones");
-        }
-        let (megabytes, seconds) = (
-            bytes.into_inner() as f64 / 1e6,
-            start.elapsed().as_secs_f64(),
-        );
-        info!(
-            "downloaded {megabytes:.1} MB in {seconds:.1} s ({:.0} Mbit/s), {} failures",
-            megabytes * 8.0 / seconds,
-            failures.into_inner()
-        );
     }
 
     /// Heights in metres, row by row from north to south. Pixels without data are NaN.
@@ -165,26 +99,7 @@ impl TileStore {
         let Some(path) = self.path(&request) else {
             return Ok(None);
         };
-        let bytes = match fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == ErrorKind::NotFound => {
-                bail!(
-                    "{} was not downloaded",
-                    dataset.item(tile).unwrap_or_default()
-                );
-            }
-            Err(error) => {
-                return Err(error).with_context(|| format!("could not read {path:?}"));
-            }
-        };
-        match decode(&bytes, detail) {
-            Ok(data) => Ok(Some(data)),
-            Err(error) => {
-                // files are checked before they are stored, so the disk must be at fault
-                let _ = fs::remove_file(&path);
-                Err(error.context(format!("{path:?} was damaged and got removed, try again")))
-            }
-        }
+        download::load(&path, |bytes| decode(bytes, detail)).map(Some)
     }
 
     /// Where a tile is stored, or `None` if there is nothing for it.
@@ -204,104 +119,37 @@ impl TileStore {
     /// Downloads a tile and returns the number of bytes.
     fn download(&self, downloader: &Downloader, request: &TileRequest) -> Result<usize> {
         let path = self.path(request).context("no such tile")?;
-        let (content, size) = downloader.get(request)?;
+        let (content, size) = get(downloader, request)?;
         write_atomically(&path, &content)?;
         Ok(size)
     }
 }
 
-impl Downloader {
-    fn new(base_url: &str, threads: usize) -> Self {
-        let threads = threads.max(1);
-        let agent = ureq::Agent::config_builder()
-            .user_agent(concat!(
-                env!("CARGO_PKG_NAME"),
-                "/",
-                env!("CARGO_PKG_VERSION")
-            ))
-            .timeout_connect(Some(Duration::from_secs(15)))
-            // Some requests stall for more than a minute. Asking again is faster.
-            .timeout_per_read(Some(Duration::from_secs(15)))
-            .max_idle_connections(threads)
-            .max_idle_connections_per_host(threads)
-            .build()
-            .new_agent();
-        Self {
-            agent,
-            base_url: base_url.to_string(),
-            threads,
-            retry_delay: Duration::from_millis(500),
-        }
-    }
-
-    /// Returns what has to be stored for a tile, and the number of bytes that were
-    /// necessary to get it.
-    fn get(&self, request: &TileRequest) -> Result<(Vec<u8>, usize)> {
-        let item = request.dataset.item(request.tile).context("no such tile")?;
-        let info = request.dataset.info();
-        let url = format!(
-            "{}/{}/{item}/{item}{}",
-            self.base_url, info.collection, info.file_suffix
-        );
-        let mut delay = self.retry_delay;
-        let mut attempt = 1;
-        loop {
-            match self.try_get(&url, request) {
-                Ok(result) => return Ok(result),
-                Err(Failure::Temporary(error)) if attempt < ATTEMPTS => {
-                    debug!("attempt {attempt} to download {url} failed: {error:#}");
-                    thread::sleep(delay);
-                    delay *= 2;
-                    attempt += 1;
-                }
-                Err(Failure::Temporary(error) | Failure::Permanent(error)) => {
-                    return Err(error.context(format!("could not download {url}")));
-                }
-            }
-        }
-    }
-
-    fn try_get(&self, url: &str, request: &TileRequest) -> Result<(Vec<u8>, usize), Failure> {
-        let TileRequest {
-            dataset, detail, ..
-        } = *request;
+/// Returns what has to be stored for a tile, and the number of bytes that were necessary to
+/// get it.
+fn get(downloader: &Downloader, request: &TileRequest) -> Result<(Vec<u8>, usize)> {
+    let TileRequest {
+        dataset,
+        tile,
+        detail,
+    } = *request;
+    let item = dataset.item(tile).context("no such tile")?;
+    let info = dataset.info();
+    let path = format!("{}/{item}/{item}{}", info.collection, info.file_suffix);
+    downloader.retry(&path, |url| {
         if detail == Detail::Overview {
-            let limit = dataset.info().overview_bytes;
-            let file = self.request(url, Some(limit))?;
+            let file = downloader.request(url, Some(0..info.overview_bytes))?;
             let size = file.len();
             match dataset.prepare(file, detail) {
                 Ok(content) => return Ok((content, size)),
                 Err(error) => debug!("{size} bytes of {url} are not enough: {error:#}"),
             }
         }
-        let file = self.request(url, None)?;
+        let file = downloader.request(url, None)?;
         let size = file.len();
-        let content = dataset
-            .prepare(file, detail)
-            .map_err(|error| Failure::Temporary(error.context("received an invalid file")))?;
+        let content = dataset.prepare(file, detail).map_err(Failure::invalid)?;
         Ok((content, size))
-    }
-
-    /// Returns the file or, if there is a limit, the first part of it. Servers are allowed
-    /// to ignore the limit.
-    fn request(&self, url: &str, limit: Option<usize>) -> Result<Vec<u8>, Failure> {
-        let mut request = self.agent.get(url);
-        if let Some(limit) = limit {
-            request = request.header("Range", format!("bytes=0-{}", limit - 1));
-        }
-        let mut response = request.call().map_err(|error| match error {
-            ureq::Error::StatusCode(status @ (400 | 401 | 403 | 404 | 410)) => {
-                Failure::Permanent(anyhow!("the server responded with status {status}"))
-            }
-            error => Failure::Temporary(error.into()),
-        })?;
-        response
-            .body_mut()
-            .with_config()
-            .limit(MAX_FILE_SIZE)
-            .read_to_vec()
-            .map_err(|error| Failure::Temporary(error.into()))
-    }
+    })
 }
 
 /// Tiles with made up content for tests.
@@ -377,9 +225,8 @@ pub mod synthetic {
 #[cfg(test)]
 mod test {
     use super::*;
-    use std::io::{BufRead, BufReader, Read, Write};
-    use std::net::TcpListener;
-    use std::sync::{Arc, Mutex};
+    use crate::download::mock::{self, response, serve};
+    use std::time::{Duration, Instant};
 
     const TILE: Tile = Tile { e: 2603, n: 1259 };
     /// The first part of the file, which contains the overview.
@@ -390,48 +237,10 @@ mod test {
         synthetic::file(TILE, |_, _| vec![1234.0])
     }
 
-    fn response(status: &str, body: &[u8]) -> Vec<u8> {
-        let mut response = format!(
-            "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n",
-            body.len()
-        )
-        .into_bytes();
-        response.extend(body);
-        response
-    }
-
-    /// Serves the given responses one after the other, then closes. Returns the
-    /// address and the headers of all requests.
-    fn serve(responses: Vec<Vec<u8>>) -> (String, Arc<Mutex<Vec<String>>>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = format!("http://{}", listener.local_addr().unwrap());
-        let requests = Arc::new(Mutex::new(vec![]));
-        let log = requests.clone();
-        thread::spawn(move || {
-            for response in responses {
-                let (mut stream, _) = listener.accept().unwrap();
-                let request: Vec<String> = BufReader::new(&stream)
-                    .lines()
-                    .map(|line| line.unwrap())
-                    .take_while(|line| !line.is_empty())
-                    .collect();
-                log.lock().unwrap().push(request.join("\n"));
-                stream.write_all(&response).unwrap();
-                // wait until the client got everything
-                stream.shutdown(std::net::Shutdown::Write).unwrap();
-                let _ = stream.read(&mut [0]);
-            }
-        });
-        (address, requests)
-    }
-
-    fn store(directory: &tempfile::TempDir, address: &str) -> TileStore {
+    fn store(directory: &tempfile::TempDir, downloader: Downloader) -> TileStore {
         TileStore {
             directory: directory.path().to_owned(),
-            downloader: Some(Downloader {
-                retry_delay: Duration::from_millis(1),
-                ..Downloader::new(address, 1)
-            }),
+            downloader: Some(downloader),
         }
     }
 
@@ -446,8 +255,8 @@ mod test {
     #[test]
     fn downloads_only_what_is_needed_and_only_once() {
         let directory = tempfile::tempdir().unwrap();
-        let (address, requests) = serve(vec![response("206 Partial Content", PREFIX)]);
-        let store = store(&directory, &address);
+        let (downloader, requests) = serve(vec![response("206 Partial Content", PREFIX)]);
+        let store = store(&directory, downloader);
         for _ in 0..3 {
             store.fetch([request(Detail::Overview), request(Detail::Overview)]);
         }
@@ -470,13 +279,13 @@ mod test {
         let directory = tempfile::tempdir().unwrap();
         let mut truncated = response("200 OK", &full_file());
         truncated.truncate(1000);
-        let (address, requests) = serve(vec![
+        let (downloader, requests) = serve(vec![
             response("503 Service Unavailable", b"busy"),
             truncated,
             response("200 OK", b"<html>login to this wifi</html>"),
             response("200 OK", &full_file()),
         ]);
-        let store = store(&directory, &address);
+        let store = store(&directory, downloader);
         store.fetch([request(Detail::Full)]);
         assert_eq!(requests.lock().unwrap().len(), 4);
         let heights = store.heights(TILE, Detail::Full).unwrap().unwrap();
@@ -486,11 +295,11 @@ mod test {
     #[test]
     fn gets_the_whole_file_if_the_first_part_is_not_enough() {
         let directory = tempfile::tempdir().unwrap();
-        let (address, requests) = serve(vec![
+        let (downloader, requests) = serve(vec![
             response("206 Partial Content", &PREFIX[..20_000]),
             response("200 OK", &full_file()),
         ]);
-        let store = store(&directory, &address);
+        let store = store(&directory, downloader);
         store.fetch([request(Detail::Overview)]);
         assert_eq!(requests.lock().unwrap().len(), 2);
         let heights = store.heights(TILE, Detail::Overview).unwrap().unwrap();
@@ -500,8 +309,8 @@ mod test {
     #[test]
     fn accepts_the_whole_file_instead_of_a_part() {
         let directory = tempfile::tempdir().unwrap();
-        let (address, requests) = serve(vec![response("200 OK", &full_file())]);
-        let store = store(&directory, &address);
+        let (downloader, requests) = serve(vec![response("200 OK", &full_file())]);
+        let store = store(&directory, downloader);
         store.fetch([request(Detail::Overview)]);
         assert_eq!(requests.lock().unwrap().len(), 1);
         let heights = store.heights(TILE, Detail::Overview).unwrap().unwrap();
@@ -511,11 +320,11 @@ mod test {
     #[test]
     fn does_not_insist_on_missing_files() {
         let directory = tempfile::tempdir().unwrap();
-        let (address, requests) = serve(vec![
+        let (downloader, requests) = serve(vec![
             response("404 Not Found", b""),
             response("206 Partial Content", PREFIX),
         ]);
-        let store = store(&directory, &address);
+        let store = store(&directory, downloader);
         store.fetch([request(Detail::Overview)]);
         assert_eq!(requests.lock().unwrap().len(), 1);
         let error = store.heights(TILE, Detail::Overview).unwrap_err();
@@ -526,7 +335,7 @@ mod test {
     fn stops_if_there_is_no_connection() {
         let directory = tempfile::tempdir().unwrap();
         // nothing listens there
-        let store = store(&directory, "http://127.0.0.1:1");
+        let store = store(&directory, mock::downloader("http://127.0.0.1:1"));
         let start = Instant::now();
         store.fetch((0..200).map(|i| TileRequest {
             tile: Tile {

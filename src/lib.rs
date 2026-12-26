@@ -12,6 +12,7 @@
 
 pub mod anki;
 pub mod camera;
+mod download;
 pub mod export;
 pub mod files;
 pub mod mesh;
