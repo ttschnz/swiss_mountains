@@ -22,7 +22,9 @@ pub struct Card<'a> {
     pub peak: &'a Peak,
     /// Html code for the question.
     pub view: String,
-    /// Files which are used in the view.
+    /// Html code for the map on the answer. Empty if there is none.
+    pub map: String,
+    /// Files which are used in the view and the map.
     pub media: Vec<PathBuf>,
 }
 
@@ -69,7 +71,6 @@ fn create_model(viewer: &str) -> Model {
         "Easting",
         "Northing",
         "View",
-        // Not used yet. It is already there because fields can not be added later.
         "Map",
     ];
     Model::new_with_options(
@@ -105,7 +106,7 @@ fn create_note(card: &Card, model: &Model) -> Result<Note> {
             &peak.easting.to_string(),
             &peak.northing.to_string(),
             &card.view,
-            "",
+            &card.map,
         ],
     )?;
     // Notes with the same id are updated when importing a deck again, instead of adding
@@ -213,12 +214,15 @@ mod test {
             .map(|name| {
                 let picture = directory.path().join(format!("{name}.webp"));
                 let terrain = directory.path().join(format!("{name}.js"));
+                let map = directory.path().join(format!("{name}_map.webp"));
                 fs::write(&picture, format!("picture of {name}")).unwrap();
                 fs::write(&terrain, format!("terrain of {name}")).unwrap();
+                fs::write(&map, format!("map of {name}")).unwrap();
                 Card {
                     peak: peak(name),
                     view: view(&picture, Some(&terrain)).unwrap(),
-                    media: vec![picture, terrain],
+                    map: view(&map, None).unwrap(),
+                    media: vec![picture, terrain, map],
                 }
             })
             .into();
@@ -227,8 +231,9 @@ mod test {
         let contents = read(&target);
 
         assert_eq!(contents.deck["name"], "Mountains::Test");
-        assert_eq!(contents.media.len(), 5);
+        assert_eq!(contents.media.len(), 7);
         assert_eq!(contents.media["Matterhorn.js"], b"terrain of Matterhorn");
+        assert_eq!(contents.media["Matterhorn_map.webp"], b"map of Matterhorn");
 
         let (guid, fields) = &contents.notes[0];
         assert_eq!(guid, cards[0].peak.uuid);
@@ -242,7 +247,7 @@ mod test {
                 "2617049",
                 "1091673",
                 r#"<img src="Matterhorn.webp"><source src="Matterhorn.js">"#,
-                ""
+                r#"<img src="Matterhorn_map.webp">"#
             ]
         );
         assert_eq!(contents.notes[1].1[1], "Piz d'Es-cha");
@@ -283,6 +288,7 @@ mod test {
             let card = Card {
                 peak: peak("Titlis"),
                 view: view(&picture, None).unwrap(),
+                map: String::new(),
                 media: vec![picture.clone()],
             };
             let target = directory.path().join("deck.apkg");

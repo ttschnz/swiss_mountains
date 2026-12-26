@@ -113,15 +113,7 @@ impl<'a> Image<'a> {
         let tiles_per_row = self.width.div_ceil(tile_width);
         let mut image = vec![f32::NAN; self.width * self.width];
         for (index, compressed) in self.chunks.iter().enumerate() {
-            let mut tile = Vec::with_capacity(tile_width * tile_height * 4);
-            LzwDecoder::with_tiff_size_switch(BitOrder::Msb, 8)
-                .into_vec(&mut tile)
-                .decode_all(compressed)
-                .status?;
-            ensure!(
-                tile.len() == tile_width * tile_height * 4,
-                "tile {index} has the wrong size"
-            );
+            let tile = unpack_lzw(compressed, tile_width * tile_height * 4)?;
             let left = index % tiles_per_row * tile_width;
             let top = index / tiles_per_row * tile_height;
             // tiles at the border are larger than necessary
@@ -135,6 +127,21 @@ impl<'a> Image<'a> {
         }
         Ok(image)
     }
+}
+
+/// Unpacks a part of a GeoTIFF file with LZW compression, whose size has to be known.
+pub fn unpack_lzw(compressed: &[u8], size: usize) -> Result<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(size);
+    LzwDecoder::with_tiff_size_switch(BitOrder::Msb, 8)
+        .into_vec(&mut bytes)
+        .decode_all(compressed)
+        .status?;
+    ensure!(
+        bytes.len() == size,
+        "expected {size} bytes, found {}",
+        bytes.len()
+    );
+    Ok(bytes)
 }
 
 /// Conversion according to ITU-R BT.601, as used by JPEG.

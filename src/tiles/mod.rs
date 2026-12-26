@@ -6,7 +6,7 @@
 //! stored at the beginning. As 4 m is enough for most purposes, usually only the
 //! first part of a file is downloaded, which is about a fifth of it.
 
-mod decode;
+pub(crate) mod decode;
 mod store;
 
 use std::sync::LazyLock;

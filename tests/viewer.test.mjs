@@ -265,6 +265,27 @@ test("the picture stays if there is no WebGL", options, async () => {
   assert.equal(await run("document.querySelector('canvas')"), null);
 });
 
+test("the answer keeps the mountain visible and marks it on the map", options, async () => {
+  const run = await open();
+  const template = read("../src/anki/back.html").replace(/{{[#/].*?}}/g, "");
+  await run(`
+    const map = image.replace("500", "800");
+    const fields = { FrontSide: question("niesen"), Name: "Niesen", Map: '<img src="' + map + '">' };
+    show(${JSON.stringify(template)}.replace(/{{(.*?)}}/g, (_, name) => fields[name] || ""))`);
+  await waitFor(run, "isLive()");
+  const layout = await run(`
+    document.getElementById("answer").scrollIntoView(); // Anki does this
+    const box = (selector) => document.querySelector(selector).getBoundingClientRect().toJSON();
+    const ring = getComputedStyle(document.querySelector(".map"), "::after");
+    const marker = [ring.left, ring.top].map(parseFloat);
+    ({ mountain: box(".mountain"), map: box(".map img"), marker, height: innerHeight })`);
+  const { mountain, map, marker, height } = layout;
+  assert.ok(map.bottom > height, "there should be too little space for everything");
+  assert.ok(mountain.top >= 0 && mountain.bottom < height, JSON.stringify(layout));
+  const [x, y] = marker;
+  assert.ok(Math.hypot(x - map.width / 2, y - map.height / 2) < 0.1, JSON.stringify(layout));
+});
+
 test("it recovers from losing the graphics context", options, async () => {
   const run = await open();
   await run("show(question('niesen'))");

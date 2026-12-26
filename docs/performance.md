@@ -18,7 +18,8 @@ connection of about 25 Mbit/s, if not mentioned otherwise with the Niesen as exa
 | clean build                          | 190 s   | 70 s          |
 | dependencies                         | 560     | 213           |
 
-The time for Bern before is an estimate based on a single mountain.
+The time for Bern before is an estimate based on a single mountain. The
+[map on the answer](#map-on-the-answer) was added later and is not included.
 
 ## Where the time went
 
@@ -109,6 +110,30 @@ has 390000. Browsers need a lot of memory for each of them.
 AnkiMobile [does not support webm](https://github.com/kitschpatrol/yanki/blob/main/docs/file-formats.md).
 AVIF would be an alternative to WebP, but it is not supported by older devices, and needs a
 large library to create it.
+
+## Map on the answer
+
+The answer shows 20 x 20 km of the national map 1:500'000. The simplest way to get it would
+be the [map service](https://docs.geo.admin.ch/visualize-data/wms.html) of swisstopo, which
+returns any section as an image. But only 20 images with 600x600 pixels per minute
+[are allowed](https://www.geo.admin.ch/en/general-terms-of-use-fsdi). The same map is also
+published as a single file. It consists of pieces of 13 x 13 km, which can be downloaded
+separately. For the 751 peaks in the canton of Bern:
+
+|                        | requests | download | time (estimate) |
+|------------------------|---------:|---------:|----------------:|
+| map service            | 751      | 113 MB   | 38 min          |
+| whole file             | 1        | 662 MB   | 3.5 min         |
+| **pieces of the file** | 77       | 39 MB    | 13 s            |
+
+- A single mountain needs 4 to 9 pieces, or 2 to 5 MB. All mountains together need 311 of
+  them, or 155 MB.
+- As WebP with quality 75, a map has about 150 KB, which makes the decks a quarter larger.
+  Without any loss it would be 590 KB, even though the difference is hard to see at four
+  times the size.
+- Creating a map takes 25 ms, almost only for compressing the image. All of them for Bern
+  take 4 s. It was twice as much when the pieces were unpacked again for each peak, so now
+  they are stored without compression.
 
 ## On a phone
 

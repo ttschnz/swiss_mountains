@@ -1,7 +1,6 @@
 # Roadmap
 
-Ideas for later. None of this is implemented yet, but the format of the cards was chosen
-with them in mind:
+Ideas for later. The format of the cards was chosen with them in mind:
 
 - A card contains the terrain and not pictures of it, so anything can be drawn from any
   direction.
@@ -39,13 +38,13 @@ with them in mind:
   on top of the canvas. To know whether a summit is hidden, follow the line of sight
   through the decoded heights. For typing, Anki has `{{type:Name}}`.
 
-- [ ] **Regional map on the back.** Show the national base map on the solution side, to
+- [x] **Regional map on the back.** Show the national base map on the solution side, to
   deepen the understanding of where the mountain is.
 
-  The notes already have the fields `Easting`, `Northing` and `Map`, and the back
-  already shows `Map`. All that is missing is to put an image in there. The map service
-  of swisstopo returns any section, about 150 KB for 20 x 20 km:
-  `https://wms.geo.admin.ch/?SERVICE=WMS&REQUEST=GetMap&VERSION=1.3.0&LAYERS=ch.swisstopo.pixelkarte-farbe&STYLES=&CRS=EPSG:2056&BBOX=2606000,1156000,2626000,1176000&WIDTH=600&HEIGHT=600&FORMAT=image/jpeg`
+  The back shows 20 x 20 km of the national map 1:500'000, with a ring around the mountain
+  ([src/map.rs](../src/map.rs)). The map service of swisstopo returns such images too, but
+  only allows 20 of them per minute, which is not enough for whole cantons
+  ([more about this](performance.md#map-on-the-answer)).
 
 - [ ] **Sun, sky and heading.** Add a sky and/or a sun to the background to make it more
   realistic, and a heading indicator (e.g. a north arrow).

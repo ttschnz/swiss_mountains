@@ -8,6 +8,7 @@
 //! 4. [export]: turn it into files for the card, with the help of
 //!    - [viewer]: terrain that is drawn on the device
 //!    - [mesh], [camera], [render] and [webp]: pictures of it
+//!    - [map]: where it is on the national map
 //! 5. [anki]: put everything in a deck
 
 pub mod anki;
@@ -15,6 +16,7 @@ pub mod camera;
 mod download;
 pub mod export;
 pub mod files;
+pub mod map;
 pub mod mesh;
 pub mod peaks;
 mod progress;

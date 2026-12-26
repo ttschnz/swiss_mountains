@@ -8,12 +8,13 @@ use std::time::Instant;
 
 use anyhow::Result;
 use clap::ValueEnum;
-use log::{debug, error, info};
+use log::{debug, error, info, warn};
 use rayon::prelude::*;
 
 use crate::anki::{self, Card};
 use crate::camera::Orbit;
 use crate::files::{fingerprint, slug, write_atomically};
+use crate::map::{self, MapStore};
 use crate::mesh::Mesh;
 use crate::peaks::Peak;
 use crate::progress::Progress;
@@ -37,6 +38,7 @@ const START_HEADING: f32 = 270.0;
 const TEXTURE_QUALITY: f32 = 75.0;
 const PICTURE_QUALITY: f32 = 80.0;
 const ANIMATION_QUALITY: f32 = 65.0;
+const MAP_QUALITY: f32 = 75.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Format {
@@ -102,6 +104,7 @@ pub fn required_tiles(peaks: &[&Peak], settings: &Settings) -> Vec<TileRequest> 
 pub fn export<'a>(
     peaks: &[&'a Peak],
     store: &TileStore,
+    maps: &MapStore,
     settings: &Settings,
     directory: &Path,
 ) -> Vec<Card<'a>> {
@@ -123,7 +126,13 @@ pub fn export<'a>(
                 let index = next.fetch_add(1, Ordering::Relaxed);
                 let Some(peak) = peaks.get(index) else { break };
                 match export_peak(peak, store, settings, directory, &pool) {
-                    Ok(card) => cards.lock().unwrap().push((index, card)),
+                    Ok(mut card) => {
+                        // the card is useful without a map as well
+                        if let Err(error) = add_map(&mut card, maps, settings, directory) {
+                            warn!("there is no map for {}: {error:#}", peak.name);
+                        }
+                        cards.lock().unwrap().push((index, card));
+                    }
                     Err(error) => error!("{} is not possible: {error:#}", peak.name),
                 }
                 progress.step();
@@ -141,6 +150,17 @@ pub fn export<'a>(
     cards.into_iter().map(|(_, card)| card).collect()
 }
 
+/// How the names of all files for a peak start.
+fn file_name(peak: &Peak, settings: &Settings) -> String {
+    format!(
+        "{}_{}_{}_{}",
+        slug(peak.name),
+        peak.easting,
+        peak.northing,
+        settings.fingerprint()
+    )
+}
+
 fn export_peak<'a>(
     peak: &'a Peak,
     store: &TileStore,
@@ -148,13 +168,7 @@ fn export_peak<'a>(
     directory: &Path,
     pool: &rayon::ThreadPool,
 ) -> Result<Card<'a>> {
-    let name = format!(
-        "{}_{}_{}_{}",
-        slug(peak.name),
-        peak.easting,
-        peak.northing,
-        settings.fingerprint()
-    );
+    let name = file_name(peak, settings);
     let file = |extension: &str| directory.join(format!("{name}.{extension}"));
     let picture = file("webp");
     let terrain = (settings.format == Format::Viewer).then(|| file("js"));
@@ -163,7 +177,12 @@ fn export_peak<'a>(
         .into_iter()
         .flatten()
         .collect();
-    let card = Card { peak, view, media };
+    let card = Card {
+        peak,
+        view,
+        map: String::new(),
+        media,
+    };
     if card.media.iter().all(|path| path.is_file()) {
         debug!("using the existing files of {}", peak.name);
         return Ok(card);
@@ -186,6 +205,19 @@ fn export_peak<'a>(
         loaded.elapsed()
     );
     Ok(card)
+}
+
+/// Adds the surroundings on the national map. Like all files, it is only created once.
+fn add_map(card: &mut Card, maps: &MapStore, settings: &Settings, directory: &Path) -> Result<()> {
+    let path = directory.join(format!("{}_map.webp", file_name(card.peak, settings)));
+    if !path.is_file() {
+        let section = maps.section(card.peak)?;
+        let section = webp::encode(&section, map::WIDTH, map::WIDTH, MAP_QUALITY)?;
+        write_atomically(&path, &section)?;
+    }
+    card.map = anki::view(&path, None)?;
+    card.media.push(path);
+    Ok(())
 }
 
 fn draw_picture(patch: &Patch, settings: &Settings) -> Result<Vec<u8>> {
@@ -261,25 +293,35 @@ mod test {
         synthetic::store(directory, tiles, height, |_, _| [90, 120, 60])
     }
 
+    fn maps(directory: &Path) -> MapStore {
+        map::synthetic::store(directory, &peaks(), |_, _| [200, 220, 190])
+    }
+
     #[test]
     fn exports_all_peaks_that_are_possible() {
         let directory = tempfile::tempdir().unwrap();
         let settings = settings(Format::Viewer);
-        let store = store(&directory.path().join("cache"), &settings);
+        let cache = directory.path().join("cache");
+        let store = store(&cache, &settings);
         let target = directory.path().join("renders");
-        let cards = export(&peaks(), &store, &settings, &target);
+        let cards = export(&peaks(), &store, &maps(&cache), &settings, &target);
         // the one without tiles is left out, and the order stays the same
         let uuids: Vec<_> = cards.iter().map(|card| card.peak.uuid).collect();
         assert_eq!(uuids, [peaks()[0].uuid, peaks()[2].uuid]);
         for card in &cards {
-            let [picture, terrain] = card.media.as_slice() else {
-                panic!("there should be two files");
+            let [picture, terrain, map] = card.media.as_slice() else {
+                panic!("there should be three files");
             };
             assert!(fs::read(picture).unwrap().starts_with(b"RIFF"));
             let terrain = fs::read_to_string(terrain).unwrap();
             assert!(terrain.starts_with("window.swissMountainsScene="));
+            let name = map.file_name().unwrap().to_str().unwrap();
+            assert_eq!(card.map, format!(r#"<img src="{name}">"#));
+            let map = fs::read(map).unwrap();
+            let map = ::webp::Decoder::new(&map).decode().unwrap();
+            assert_eq!((map.width(), map.height()), (800, 800));
         }
-        assert_eq!(fs::read_dir(&target).unwrap().count(), 4);
+        assert_eq!(fs::read_dir(&target).unwrap().count(), 6);
 
         // nothing is done again
         let modified = |card: &Card| -> SystemTime {
@@ -288,24 +330,44 @@ mod test {
         };
         let before = modified(&cards[0]);
         let offline = TileStore::offline("does/not/exist");
-        let again = export(&peaks(), &offline, &settings, &target);
+        let no_maps = MapStore::offline("does/not/exist");
+        let again = export(&peaks(), &offline, &no_maps, &settings, &target);
         assert_eq!(again.len(), 2);
         assert_eq!(modified(&again[0]), before);
+        assert_eq!(again[0].media, cards[0].media);
 
         // unless something else is requested
         let mut other = settings.clone();
         other.resolution.texture = 41;
-        assert!(export(&peaks(), &offline, &other, &target).is_empty());
+        assert!(export(&peaks(), &offline, &no_maps, &other, &target).is_empty());
+    }
+
+    #[test]
+    fn maps_are_optional() {
+        let directory = tempfile::tempdir().unwrap();
+        let settings = settings(Format::Viewer);
+        let cache = directory.path().join("cache");
+        let store = store(&cache, &settings);
+        let export = |maps| export(&peaks()[..1], &store, &maps, &settings, directory.path());
+        let card = &export(MapStore::offline("does/not/exist"))[0];
+        assert_eq!(card.map, "");
+        assert_eq!(card.media.len(), 2);
+        // they are added as soon as they are available
+        let card = &export(maps(&cache))[0];
+        assert!(card.map.contains("_map.webp"));
+        assert_eq!(card.media.len(), 3);
     }
 
     #[test]
     fn exports_animations() {
         let directory = tempfile::tempdir().unwrap();
         let settings = settings(Format::Webp);
-        let store = store(&directory.path().join("cache"), &settings);
-        let cards = export(&peaks()[..1], &store, &settings, directory.path());
-        let [animation] = cards[0].media.as_slice() else {
-            panic!("there should be only one file");
+        let cache = directory.path().join("cache");
+        let store = store(&cache, &settings);
+        let target = directory.path();
+        let cards = export(&peaks()[..1], &store, &maps(&cache), &settings, target);
+        let [animation, _map] = cards[0].media.as_slice() else {
+            panic!("there should be only two files");
         };
         let animation = fs::read(animation).unwrap();
         let animation = ::webp::AnimDecoder::new(&animation).decode().unwrap();

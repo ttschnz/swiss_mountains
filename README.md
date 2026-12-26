@@ -6,6 +6,8 @@ cards show the actual terrain in 3D, made from the height model
 [SWISSIMAGE](https://opendata.swiss/de/dataset/swissimage-10-cm-digitale-orthophotomosaik-der-schweiz)
 of swisstopo. The names come from
 [swissNAMES3D](https://opendata.swiss/en/dataset/swissnames3d-geografische-namen-der-landesvermessung).
+The answer also shows where the mountain is on the
+[national map](https://opendata.swiss/en/dataset/landeskarte-1-500000).
 
 ![Example: the mountain Niesen, turning](docs/assets/Niesen.webp)
 
@@ -44,7 +46,7 @@ deleted at any time.
 
 | `--format` | per mountain | |
 |---|---|---|
-| `viewer` (default) | 0.7 MB | The card contains the terrain, which is drawn while looking at it. Where that is not possible, there is a picture. |
+| `viewer` (default) | 0.8 MB | The card contains the terrain, which is drawn while looking at it. Where that is not possible, there is a picture. |
 | `webp` | 4 MB | An animated image. Works without scripts and WebGL. |
 
 `viewer` was tested with Anki 26.09 on Linux, and with AnkiDroid 2.25 on a Pixel 6a.
@@ -98,6 +100,6 @@ git lfs pull --include "data/raw/*" --exclude ""
 
 ## Data
 © [swisstopo](https://www.swisstopo.admin.ch). The decks contain data of swissALTI3D,
-SWISSIMAGE, swissNAMES3D and swissBOUNDARIES3D, which can be
+SWISSIMAGE, swissNAMES3D, swissBOUNDARIES3D and the national map 1:500'000, which can be
 [used freely](https://www.swisstopo.admin.ch/en/terms-of-use-free-geodata-and-geoservices)
 as long as the source is mentioned.

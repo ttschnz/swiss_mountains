@@ -4,11 +4,12 @@ use anyhow::{bail, ensure, Context, Result};
 use clap::{ArgGroup, Parser};
 use clap_num::si_number;
 use env_logger::fmt::TimestampPrecision;
-use log::info;
+use log::{info, warn};
 
 use swiss_mountains::anki::create_deck;
 use swiss_mountains::export::{export, required_tiles, Format, Settings};
 use swiss_mountains::files::slug;
+use swiss_mountains::map::MapStore;
 use swiss_mountains::peaks::{self, Peak, PeakKind, RegionType};
 use swiss_mountains::terrain::Resolution;
 use swiss_mountains::tiles::TileStore;
@@ -267,10 +268,14 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let settings = cli.settings()?;
-    let store = if cli.offline {
-        TileStore::offline(&cli.cache_directory)
+    let (cache, threads) = (&cli.cache_directory, cli.download_threads);
+    let (store, maps) = if cli.offline {
+        (TileStore::offline(cache), MapStore::offline(cache))
     } else {
-        TileStore::new(&cli.cache_directory, cli.download_threads)
+        (
+            TileStore::new(cache, threads),
+            MapStore::new(cache, threads),
+        )
     };
 
     info!(
@@ -279,7 +284,14 @@ fn main() -> Result<()> {
         selection.deck_name
     );
     store.fetch(required_tiles(&selection.peaks, &settings));
-    let cards = export(&selection.peaks, &store, &settings, &cli.render_directory);
+    maps.fetch(&selection.peaks);
+    let cards = export(
+        &selection.peaks,
+        &store,
+        &maps,
+        &settings,
+        &cli.render_directory,
+    );
     ensure!(!cards.is_empty(), "all peaks failed");
 
     let target = cli
@@ -293,6 +305,10 @@ fn main() -> Result<()> {
         showfile::show_path_in_file_manager(std::path::absolute(target)?);
     }
 
+    let without_map = cards.iter().filter(|card| card.map.is_empty()).count();
+    if without_map > 0 {
+        warn!("{without_map} peaks have no map, see above");
+    }
     let failed = selection.peaks.len() - cards.len();
     ensure!(
         failed == 0,
