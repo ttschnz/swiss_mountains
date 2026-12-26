@@ -224,15 +224,13 @@ where
 {
     let detail = area.detail(samples);
     let tiles = area.tiles(samples);
-    let (east, north) = (|tile: &Tile| tile.e, |tile: &Tile| tile.n);
-    let (west, east) = (
-        tiles.iter().map(east).min().unwrap_or(0),
-        tiles.iter().map(east).max().unwrap_or(0),
-    );
-    let (south, north) = (
-        tiles.iter().map(north).min().unwrap_or(0),
-        tiles.iter().map(north).max().unwrap_or(0),
-    );
+    let bounds = |coordinate: fn(&Tile) -> i32| {
+        let coordinates = || tiles.iter().map(coordinate);
+        let (min, max) = (coordinates().min(), coordinates().max());
+        (min.unwrap_or(0), max.unwrap_or(0))
+    };
+    let (west, east) = bounds(|tile| tile.e);
+    let (south, north) = bounds(|tile| tile.n);
 
     // Combine the tiles to one image. This is done sequentially, as each row consists
     // of several tiles, but it is only a copy.

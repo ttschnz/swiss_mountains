@@ -23,9 +23,9 @@ use crate::{viewer, webp};
 
 /// Limits how much is done in parallel. The largest part are the pixels while drawing a
 /// picture, and the aerial images before they are scaled down.
-const MAX_MEMORY: usize = 4 << 30;
-const MEMORY_PER_PIXEL: usize = 50;
-const MEMORY_PER_PEAK: usize = 100 << 20;
+const MAX_MEMORY: u64 = 4 << 30;
+const MEMORY_PER_PIXEL: u64 = 50;
+const MEMORY_PER_PEAK: u64 = 100 << 20;
 
 /// How much terrain is shown around a peak: the radius in metres per metre of altitude.
 const RADIUS_PER_ALTITUDE: i32 = 2;
@@ -69,10 +69,11 @@ impl Settings {
 
     /// How many threads can be used without running out of memory.
     fn threads(&self) -> usize {
-        let memory = MEMORY_PER_PEAK + MEMORY_PER_PIXEL * self.width * self.height;
+        let pixels = self.width as u64 * self.height as u64;
+        let limit = MAX_MEMORY / (MEMORY_PER_PEAK + MEMORY_PER_PIXEL * pixels);
         thread::available_parallelism()
             .map_or(4, usize::from)
-            .min(MAX_MEMORY / memory)
+            .min(limit as usize)
             .max(1)
     }
 }

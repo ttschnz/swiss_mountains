@@ -2,6 +2,7 @@
 name = "swiss_mountains_rs"
 version = "0.2.0"
 edition = "2021"
+rust-version = "1.89"
 description = "Creates Anki decks to learn the names of Swiss mountains"
 repository = "https://github.com/ttschnz/swiss_mountains"
 
