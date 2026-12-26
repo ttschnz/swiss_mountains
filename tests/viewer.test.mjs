@@ -57,7 +57,11 @@ const PAGE = `<!doctype html>
     };
   };
   const { prototype } = WebGL2RenderingContext;
-  wrap(prototype, "drawElements", () => state.frames++);
+  wrap(prototype, "drawElements", () => {
+    state.frames++;
+    // microtasks run when everything is drawn, but before it is displayed
+    queueMicrotask(readColumn);
+  });
   wrap(prototype, "createProgram", () => state.contexts++);
   wrap(prototype, "createBuffer", () => state.buffers++);
   wrap(prototype, "deleteBuffer", () => state.buffers--);
@@ -68,6 +72,19 @@ const PAGE = `<!doctype html>
     if (z === 0) state.heading = (Math.atan2(-y, x) * 180) / Math.PI;
   });
   const isLive = () => document.querySelector(".mountain").classList.contains("live");
+
+  /** Returns the colors in the middle of the next frame, from top to bottom. */
+  const getColumn = () => new Promise((resolve) => (state.onColumn = resolve));
+  function readColumn() {
+    if (!state.onColumn) return;
+    const gl = document.querySelector("canvas").getContext("webgl2");
+    const { width, height } = gl.canvas;
+    const pixels = new Uint8Array(4 * height);
+    gl.readPixels(width >> 1, 0, 1, height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+    const rows = Array.from({ length: height }, (_, y) => [...pixels.subarray(4 * y, 4 * y + 3)]);
+    state.onColumn(rows.reverse());
+    state.onColumn = null;
+  }
 </script>`;
 
 const names = [process.env.CHROMIUM, "chromium", "chromium-browser", "google-chrome", "chrome"];
@@ -175,6 +192,25 @@ test("the terrain is shown and continues to turn on the answer", options, async 
   const turned = difference(await run("state.heading"), start);
   assert.ok(turned > 10 && turned < 60, `turned by ${turned}`);
   assert.equal(await run("state.textures"), 1);
+});
+
+test("there is a wall below the terrain", options, async () => {
+  const run = await open();
+  await run("show(question('niesen'))");
+  await waitFor(run, "isLive()");
+  const column = await run("getColumn()");
+  const background = String([10, 10, 13]);
+  const colors = column.filter((color) => String(color) !== background);
+  const isTerrain = ([red, green]) => green > red + 10;
+  const end = colors.findLastIndex(isTerrain) + 1;
+  assert.ok(end > 20, `terrain: ${colors.join(" ")}`);
+  // it is gray, and gets darker towards the bottom
+  const wall = colors.slice(end);
+  assert.ok(wall.length > 5, `wall: ${wall.join(" ")}`);
+  assert.ok(wall.every(([red, green, blue]) => Math.abs(red - green) + Math.abs(red - blue) < 15));
+  assert.ok(wall[0][0] > wall.at(-1)[0]);
+  assert.equal(String(column[0]), background);
+  assert.equal(String(column.at(-1)), background);
 });
 
 test("a card that is shown twice while loading still works", options, async () => {

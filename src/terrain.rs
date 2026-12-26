@@ -154,13 +154,6 @@ impl Patch {
         let coordinate = |index: usize| (2 * index + 1) as f32 / self.grid as f32 * radius - radius;
         (coordinate(column), -coordinate(row))
     }
-
-    /// The radius up to which the terrain should be drawn, where 1 is the side length of
-    /// the texture. It is slightly smaller than the circle with data, so that there are
-    /// complete grid cells everywhere along the border.
-    pub fn visible_radius(&self) -> f32 {
-        0.5 - 1.5 / self.grid as f32
-    }
 }
 
 #[cfg(test)]

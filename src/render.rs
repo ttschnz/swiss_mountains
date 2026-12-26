@@ -1,14 +1,20 @@
 //! Draws the terrain, without any graphics hardware, driver or display.
 //!
-//! As the terrain is a regular grid, this needs very little: project all points of the
-//! grid, fill the triangles between them while keeping only the closest ones, and
-//! finally look up the colors. Several pictures can be drawn in parallel.
+//! This needs very little: project all points, fill the triangles between them while
+//! keeping only the closest ones, and finally look up the colors. Several pictures can be
+//! drawn in parallel.
+
+use std::ops::Range;
 
 use crate::camera::View;
+use crate::mesh::Mesh;
 use crate::terrain::Patch;
 
 /// Color of the background.
 pub const BACKGROUND: [u8; 3] = [10, 10, 13];
+
+/// Colors of the wall at its lower end, and at the altitude of the highest point.
+pub const WALL: [[u8; 3]; 2] = [[26, 26, 30], [92, 90, 90]];
 
 /// Samples per pixel, horizontally and vertically. The ground is seen at a flat angle,
 /// so there is much more detail to average in the vertical direction.
@@ -17,11 +23,15 @@ const SAMPLES: [usize; 2] = [2, 3];
 /// Tolerance for samples exactly between two triangles.
 const EPSILON: f32 = 1e-3;
 
-/// Position on the texture, from 0 to 1. Stored as a fraction of 2^16 on the canvas to
-/// save memory, as the access to it is what takes most of the time.
-type TexturePosition = [f32; 2];
+/// What there is at a certain point. For the terrain, this is the position on the texture
+/// from 0 to 1. For the wall, it is [ON_WALL] and the relative height. Stored as a fraction
+/// of 2^16 on the canvas to save memory, as the access to it is what takes most of the time.
+type Surface = [f32; 2];
 
-/// A point of the grid in the picture.
+/// Never a position on the texture, because the terrain ends before.
+const ON_WALL: f32 = 1.0;
+
+/// A point of the mesh in the picture.
 #[derive(Clone, Copy)]
 struct Vertex {
     /// Position in samples from the top left corner.
@@ -38,31 +48,24 @@ struct Canvas {
     height: usize,
     /// 0 is infinitely far away.
     nearness: Vec<f32>,
-    position: Vec<[u16; 2]>,
-    /// Everything on the texture that is further away from the center than the square
-    /// root of this is cut off, which gives a smooth border.
-    radius_squared: f32,
+    surface: Vec<[u16; 2]>,
 }
 
-/// Returns the RGB values of a picture of the terrain.
-pub fn render(patch: &Patch, view: &View, width: usize, height: usize) -> Vec<u8> {
-    let grid = patch.grid;
+/// Returns the RGB values of a picture of the mesh, with the texture of the patch.
+pub fn render(patch: &Patch, mesh: &Mesh, view: &View, width: usize, height: usize) -> Vec<u8> {
     let samples = width * SAMPLES[0] * height * SAMPLES[1];
     let mut canvas = Canvas {
         width: width * SAMPLES[0],
         height: height * SAMPLES[1],
         nearness: vec![0.0; samples],
-        position: vec![[0; 2]; samples],
-        radius_squared: patch.visible_radius().powi(2),
+        surface: vec![[0; 2]; samples],
     };
-    let vertices: Vec<Vertex> = patch
-        .heights
+    let vertices: Vec<Vertex> = mesh
+        .points
         .iter()
-        .enumerate()
-        .map(|(index, height)| {
-            // points without data become NaN here
-            let (x, y) = patch.position(index / grid, index % grid);
-            let [x, y, distance] = view.project([x, y, *height]);
+        .map(|point| {
+            // becomes NaN where there is no data, but there are no triangles either
+            let [x, y, distance] = view.project(*point);
             Vertex {
                 x: (1.0 + x) / 2.0 * canvas.width as f32,
                 y: (1.0 - y) / 2.0 * canvas.height as f32,
@@ -71,28 +74,31 @@ pub fn render(patch: &Patch, view: &View, width: usize, height: usize) -> Vec<u8
         })
         .collect();
 
-    let corner = |row: usize, column: usize| {
-        let position = [column, row].map(|index| (index as f32 + 0.5) / grid as f32);
-        (vertices[row * grid + column], position)
-    };
-    for row in 0..grid - 1 {
-        for column in 0..grid - 1 {
-            let north_east = corner(row, column + 1);
-            let south_west = corner(row + 1, column);
-            canvas.triangle([corner(row, column), south_west, north_east]);
-            canvas.triangle([north_east, south_west, corner(row + 1, column + 1)]);
-        }
+    for corners in &mesh.terrain {
+        canvas.triangle(corners.map(|index| {
+            let [x, y, _] = mesh.points[index as usize];
+            let position = [x, -y].map(|value| 0.5 + value / (2.0 * mesh.radius));
+            (vertices[index as usize], position)
+        }));
+    }
+    for corners in &mesh.wall {
+        canvas.triangle(corners.map(|index| {
+            let [_, _, z] = mesh.points[index as usize];
+            let height = (z - mesh.bottom) / (mesh.top - mesh.bottom);
+            (vertices[index as usize], [ON_WALL, height])
+        }));
     }
     canvas.resolve(patch)
 }
 
 impl Canvas {
-    fn triangle(&mut self, corners: [(Vertex, TexturePosition); 3]) {
-        let [(a, a_position), (b, b_position), (c, c_position)] = corners;
-        // Twice the area of the triangle. Is NaN if there is no data for a corner.
+    fn triangle(&mut self, corners: [(Vertex, Surface); 3]) {
+        let [(a, a_surface), (b, b_surface), (c, c_surface)] = corners;
+        // Twice the area of the triangle. It is negative if the corners are in counterclockwise
+        // order, as y points down. Otherwise, one would see it from behind.
         let (ab, ac) = ((b.x - a.x, b.y - a.y), (c.x - a.x, c.y - a.y));
         let area = ab.0 * ac.1 - ab.1 * ac.0;
-        if area == 0.0 || area.is_nan() {
+        if area >= 0.0 {
             return;
         }
 
@@ -106,14 +112,24 @@ impl Canvas {
         let columns = range([a.x, b.x, c.x], self.width);
         let rows = range([a.y, b.y, c.y], self.height);
 
-        // How much b and c contribute at the first sample, and the change per column.
-        let step = (ac.1 / area, -ab.1 / area);
+        // Triangles of the wall are tall, narrow and slightly tilted. Without skipping the
+        // samples next to them, they would take longer than the whole terrain.
+        let is_tall = rows.len() > 16;
+        // How much b and c contribute changes by this much per column.
+        let scale = 1.0 / area;
+        let step = [ac.1 * scale, -ab.1 * scale];
+        let x = columns.start as f32 + 0.5 - a.x;
         for row in rows {
-            let x = columns.start as f32 + 0.5 - a.x;
             let y = row as f32 + 0.5 - a.y;
-            let mut weight_b = (x * ac.1 - y * ac.0) / area;
-            let mut weight_c = (y * ab.0 - x * ab.1) / area;
-            for column in columns.clone() {
+            let mut weights = [(x * ac.1 - y * ac.0) * scale, (y * ab.0 - x * ab.1) * scale];
+            let mut columns = columns.clone();
+            if is_tall {
+                let inside = columns_inside(weights, step, columns.len());
+                weights = [0, 1].map(|i| weights[i] + inside.start as f32 * step[i]);
+                columns = columns.start + inside.start..columns.start + inside.end;
+            }
+            for column in columns {
+                let [weight_b, weight_c] = weights;
                 let is_inside = weight_b >= -EPSILON
                     && weight_c >= -EPSILON
                     && weight_b + weight_c <= 1.0 + EPSILON;
@@ -121,20 +137,18 @@ impl Canvas {
                     let mix = |a: f32, b: f32, c: f32| a + weight_b * (b - a) + weight_c * (c - a);
                     let nearness = mix(a.nearness, b.nearness, c.nearness);
                     // the perspective within a triangle is negligible
-                    let position = [0, 1].map(|i| mix(a_position[i], b_position[i], c_position[i]));
-                    self.draw(row * self.width + column, nearness, position);
+                    let surface = [0, 1].map(|i| mix(a_surface[i], b_surface[i], c_surface[i]));
+                    self.draw(row * self.width + column, nearness, surface);
                 }
-                weight_b += step.0;
-                weight_c += step.1;
+                weights = [weight_b + step[0], weight_c + step[1]];
             }
         }
     }
 
-    fn draw(&mut self, index: usize, nearness: f32, position: TexturePosition) {
-        let [x, y] = position.map(|value| value - 0.5);
-        if nearness > self.nearness[index] && x * x + y * y < self.radius_squared {
+    fn draw(&mut self, index: usize, nearness: f32, surface: Surface) {
+        if nearness > self.nearness[index] {
             self.nearness[index] = nearness;
-            self.position[index] = position.map(|value| (value * 65536.0) as u16);
+            self.surface[index] = surface.map(|value| (value * 65536.0) as u16);
         }
     }
 
@@ -150,7 +164,10 @@ impl Canvas {
                     let start = (row + y) * self.width + column;
                     for index in start..start + SAMPLES[0] {
                         if self.nearness[index] > 0.0 {
-                            let color = texture_color(patch, self.position[index]);
+                            let color = match self.surface[index] {
+                                [u16::MAX, height] => wall_color(height),
+                                position => texture_color(patch, position),
+                            };
                             sum = [0, 1, 2].map(|channel| sum[channel] + color[channel]);
                             hits += 1;
                         }
@@ -166,6 +183,37 @@ impl Canvas {
         }
         pixels
     }
+}
+
+/// The columns of a row in which a triangle is, or up to one more on both sides. `weights`
+/// is how much the second and third corner contribute at the first column.
+fn columns_inside(weights: [f32; 2], step: [f32; 2], count: usize) -> Range<usize> {
+    let (mut first, mut last) = (0.0f32, count as f32);
+    for (weight, step) in [
+        (weights[0], step[0]),
+        (weights[1], step[1]),
+        (1.0 - weights[0] - weights[1], -step[0] - step[1]),
+    ] {
+        let end = -weight / step; // where this corner does not contribute anymore
+        if step > 0.0 {
+            first = first.max(end);
+        } else if step < 0.0 {
+            last = last.min(end);
+        }
+    }
+    // the conversion to an integer rounds towards zero
+    let end = (last + 2.0).max(0.0) as usize;
+    let end = end.min(count);
+    ((first - 1.0).ceil().max(0.0) as usize).min(end)..end
+}
+
+/// The color of the wall at a relative height. The result has 16 fractional bits.
+fn wall_color(height: u16) -> [u32; 3] {
+    let height = u32::from(height);
+    [0, 1, 2].map(|channel| {
+        let [bottom, top] = WALL.map(|color| u32::from(color[channel]));
+        bottom * ((1 << 16) - height) + top * height
+    })
 }
 
 /// Interpolates between the four closest pixels of the texture. The result has 16
@@ -195,6 +243,7 @@ fn texture_color(patch: &Patch, position: [u16; 2]) -> [u32; 3] {
 mod test {
     use super::*;
     use crate::camera::Orbit;
+    use std::cmp::Reverse;
 
     const WIDTH: usize = 120;
     const HEIGHT: usize = 80;
@@ -202,8 +251,9 @@ mod test {
     const GREEN: [u8; 3] = [0, 200, 0];
 
     fn picture(patch: &Patch, heading: f32) -> Vec<[u8; 3]> {
-        let orbit = Orbit::new(patch, WIDTH as f32 / HEIGHT as f32);
-        let pixels = render(patch, &orbit.facing(heading), WIDTH, HEIGHT);
+        let mesh = Mesh::new(patch);
+        let orbit = Orbit::new(&mesh, WIDTH as f32 / HEIGHT as f32);
+        let pixels = render(patch, &mesh, &orbit.facing(heading), WIDTH, HEIGHT);
         assert_eq!(pixels.len(), WIDTH * HEIGHT * 3);
         pixels.as_chunks().0.to_vec()
     }
@@ -260,7 +310,8 @@ mod test {
         let patch = Patch::synthetic(5000, 100, 1, height, |_, _| RED);
         let pixels = picture(&patch, 45.0);
         assert_eq!(pixels[0], BACKGROUND);
-        let view = Orbit::new(&patch, WIDTH as f32 / HEIGHT as f32).facing(45.0);
+        let mesh = Mesh::new(&patch);
+        let view = Orbit::new(&mesh, WIDTH as f32 / HEIGHT as f32).facing(45.0);
         let [_, y, _] = view.project([0.0, 0.0, 500.0]);
         let row = ((1.0 - y) / 2.0 * HEIGHT as f32) as usize;
         let row = &pixels[row * WIDTH..][..WIDTH];
@@ -272,6 +323,60 @@ mod test {
             let transitions = row.windows(2).filter(|w| (w[0] == RED) != (w[1] == RED));
             assert!(transitions.count() <= 4);
         }
+    }
+
+    #[test]
+    fn terrain_is_not_visible_from_below() {
+        // a bowl, so the border is higher than everything inside of it
+        let height = |x: f32, y: f32| 500.0 + 0.3 * x.hypot(y);
+        let patch = Patch::synthetic(5000, 60, 1, height, |_, _| RED);
+        let is_terrain = |[r, g, _]: [u8; 3]| r > g + 5;
+        for heading in [0.0, 100.0, 200.0, 300.0] {
+            let pixels = picture(&patch, heading);
+            let column = pixels.iter().skip(WIDTH / 2).step_by(WIDTH).copied();
+            let column: Vec<_> = column.filter(|pixel| *pixel != BACKGROUND).collect();
+            // At the top is the opposite side of the bowl, seen from the inside.
+            let end = column.iter().take_while(|p| is_terrain(**p)).count();
+            assert!(end > 5, "{column:?}");
+            // Below that is only the wall, which gets darker towards the bottom.
+            let wall = &column[end..];
+            assert!(wall.len() > 20, "{column:?}");
+            assert!(!wall.iter().any(|pixel| is_terrain(*pixel)), "{column:?}");
+            assert!(wall.is_sorted_by_key(|[r, _, _]| Reverse(*r)), "{column:?}");
+        }
+    }
+
+    #[test]
+    fn only_samples_outside_of_a_triangle_are_skipped() {
+        let count = 200;
+        for i in 0..5000 {
+            // weights at the first column, and their change per column
+            let noise = |seed: i32| ((i * 7 + seed) as f32 * 12.9898).sin() * 43758.547 % 1.0;
+            let weights = [noise(1) * 5.0, noise(2) * 5.0];
+            let step = [
+                noise(3) * 0.2,
+                if i % 10 == 0 { 0.0 } else { noise(4) * 0.2 },
+            ];
+            let range = columns_inside(weights, step, count);
+            assert!(range.end <= count);
+            for column in 0..count {
+                let [b, c] = [0, 1].map(|i| weights[i] + column as f32 * step[i]);
+                if b >= 0.0 && c >= 0.0 && b + c <= 1.0 {
+                    assert!(
+                        range.contains(&column),
+                        "{column} {range:?} {weights:?} {step:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wall_color_depends_on_the_height() {
+        let color = |height: f32| wall_color((height * 65536.0) as u16).map(|v| (v >> 16) as u8);
+        assert_eq!(color(0.0), WALL[0]);
+        assert_eq!(color(0.5), [59, 58, 60]);
+        assert_eq!(color(1.0), WALL[1].map(|value| value - 1)); // is never reached entirely
     }
 
     #[test]

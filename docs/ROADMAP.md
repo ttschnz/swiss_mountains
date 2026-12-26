@@ -11,6 +11,13 @@ with them in mind:
   breaking existing decks. `version` only has to change if existing ones do.
 - Importing a newer deck updates the cards and keeps the learning progress.
 
+## Bugs
+- [x] **Seeing under the mesh** When the border of the mesh is higher than something on the inside, the underside of the world is rendered aswell. This could maybe be fixed through 1) a wall on the side or 2) checking the direction for each rendered triangles
+
+  Solved with a wall ([src/mesh.rs](../src/mesh.rs)). It is also there where the terrain
+  ends at the national border. As the terrain is closed now, triangles that face away from
+  the camera are skipped too.
+
 ## Ideas
 
 - [ ] **Swipe to rotate.** Turn the mountain by swiping instead of only watching it rotate

@@ -72,6 +72,7 @@ pub fn scene(patch: &Patch, texture_quality: f32) -> Result<String> {
 mod test {
     use super::*;
     use crate::camera::Orbit;
+    use crate::mesh::Mesh;
     use serde_json::Value;
     use std::io::Write;
     use std::process::{Command, Stdio};
@@ -85,6 +86,19 @@ mod test {
             }
         };
         Patch::synthetic(4000, grid, 64, height, |x, _| [100, 150, (x / 50.0) as u8])
+    }
+
+    /// Terrain with many small holes, and therefore a lot of walls.
+    fn scattered_patch(grid: usize) -> Patch {
+        let height = |x: f32, y: f32| {
+            let noise = ((x * 12.9898 + y * 78.233).sin() * 43758.547).rem_euclid(1.0);
+            if noise < 0.2 {
+                f32::NAN
+            } else {
+                1000.0 + 500.0 * noise
+            }
+        };
+        Patch::synthetic(4000, grid, 1, height, |_, _| [0; 3])
     }
 
     /// Executes javascript, where `viewer` contains the exported functions of the viewer
@@ -123,22 +137,32 @@ mod test {
     }
 
     #[test]
-    fn viewer_gets_the_same_terrain() {
-        for grid in [2, 3, 50, 101] {
-            let patch = patch(grid);
+    fn viewer_creates_the_same_mesh() {
+        let patches = [2, 3, 10, 50, 101].map(patch);
+        for patch in patches.into_iter().chain([scattered_patch(80)]) {
+            let expected = Mesh::new(&patch);
             let scene = scene(&patch, 50.0).unwrap();
-            let script = "return [...viewer.createMesh(scene.patches[0]).points]";
-            let Some(points) = run(&scene, script) else {
+            let script = "
+                const { points, terrain, wall, bottom, top } = viewer.createMesh(scene.patches[0]);
+                return [[...points], [...terrain], [...wall], [bottom, top]];";
+            let Some(mesh) = run(&scene, script) else {
                 return;
             };
-            let points = numbers(&points);
-            assert_eq!(points.len(), grid * grid * 3);
-            for (index, point) in points.as_chunks::<3>().0.iter().enumerate() {
-                let (x, y) = patch.position(index / grid, index % grid);
-                assert!((point[0] - x).abs() < 0.01 && (point[1] - y).abs() < 0.01);
-                let height = patch.heights[index];
-                assert_eq!(height.is_nan(), point[2].is_nan());
-                assert!(height.is_nan() || (height - point[2]).abs() <= 0.501);
+            let [points, terrain, wall, range] = [0, 1, 2, 3].map(|i| numbers(&mesh[i]));
+
+            let triangles = |values: &[f32]| values.iter().map(|v| *v as u32).collect::<Vec<_>>();
+            assert_eq!(triangles(&terrain), expected.terrain.as_flattened());
+            assert_eq!(triangles(&wall), expected.wall.as_flattened());
+            // altitudes are rounded to a metre
+            assert!((range[0] - expected.bottom).abs() < 0.01);
+            assert!((range[1] - expected.top).abs() <= 0.501);
+            let points = points.as_chunks::<3>().0;
+            assert_eq!(points.len(), expected.points.len());
+            for (point, expected) in points.iter().zip(&expected.points) {
+                assert!((point[0] - expected[0]).abs() < 0.01);
+                assert!((point[1] - expected[1]).abs() < 0.01);
+                assert_eq!(point[2].is_nan(), expected[2].is_nan());
+                assert!(point[2].is_nan() || (point[2] - expected[2]).abs() <= 0.501);
             }
         }
     }
@@ -147,8 +171,8 @@ mod test {
     fn viewer_uses_the_same_camera() {
         let patch = patch(60);
         let script = "
-            const { points } = viewer.createMesh(scene.patches[0]);
-            const camera = viewer.fitCamera(points, 4000, 1.6);
+            const mesh = viewer.createMesh(scene.patches[0]);
+            const camera = viewer.fitCamera(mesh, 4000, 1.6);
             const { right, up, forward } = viewer.cameraAxes(70, camera.elevation);
             // the same calculation as in the shader
             const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
@@ -162,7 +186,7 @@ mod test {
         let Some(actual) = run(&scene(&patch, 50.0).unwrap(), script) else {
             return;
         };
-        let expected = Orbit::new(&patch, 1.6)
+        let expected = Orbit::new(&Mesh::new(&patch), 1.6)
             .facing(70.0)
             .project([500.0, -1500.0, 1800.0]);
         for (actual, expected) in numbers(&actual).iter().zip(expected) {

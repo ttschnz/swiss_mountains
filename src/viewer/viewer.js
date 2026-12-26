@@ -20,8 +20,9 @@
   "use strict";
 
   const FORMAT_VERSION = 1;
-  /** Has to be the same as in src/render.rs. */
-  const BACKGROUND = [10 / 255, 10 / 255, 13 / 255];
+  /** The colors have to be the same as in src/render.rs, which contains more explanations. */
+  const BACKGROUND = [10, 10, 13];
+  const WALL = [[26, 26, 30], [92, 90, 90]];
   /** The compass direction at the start. The same as in the picture. */
   const START_HEADING = 270;
   const DEGREES_PER_SECOND = 10;
@@ -109,38 +110,154 @@
   }
 
   /**
-   * Returns the points of a patch and the triangles between them. Points are given in
-   * metres to the east and north of the center, and above sea level.
+   * Returns the surfaces of a patch as triangles between points: the terrain up to a round
+   * border, and the wall below it. Points are given in metres to the east and north of the
+   * center, and above sea level. They start with the ones of the grid. The corners of all
+   * triangles are in counterclockwise order when looking at them from the outside.
+   *
+   * Counterpart of src/mesh.rs, which contains more explanations.
    */
   function createMesh(patch) {
+    const BASE_HEIGHT = 0.02;
+    // States of the points on the grid. 0 is no data.
+    const HIDDEN = 1; // outside of the border
+    const VISIBLE = 2;
+
     const size = patch.grid;
     const heights = decodeHeights(decodeBase64(patch.heights), size);
-    const points = new Float32Array(size * size * 3);
-    const triangles = new Uint32Array((size - 1) * (size - 1) * 6);
-    const coordinate = (index) => ((2 * index + 1) / size - 1) * patch.radius;
-    let count = 0;
-    const addTriangle = (a, b, c) => {
-      if (heights[a] && heights[b] && heights[c]) {
-        triangles[count++] = a;
-        triangles[count++] = b;
-        triangles[count++] = c;
+    const states = new Uint8Array(size * size);
+    let points = new Float32Array(3 * size * (size + 50)); // gets larger if necessary
+    let pointCount = 0;
+    function addPoint(x, y, z) {
+      if (3 * pointCount === points.length) {
+        const larger = new Float32Array(2 * points.length);
+        larger.set(points);
+        points = larger;
       }
-    };
+      points[3 * pointCount] = x;
+      points[3 * pointCount + 1] = y;
+      points[3 * pointCount + 2] = z;
+      return pointCount++;
+    }
+
+    let highest = 0;
     for (let row = 0, index = 0; row < size; row++) {
+      const y = 2 * row + 1 - size;
       for (let column = 0; column < size; column++, index++) {
-        points[3 * index] = coordinate(column);
-        points[3 * index + 1] = -coordinate(row);
-        points[3 * index + 2] = heights[index]
-          ? patch.base + patch.step * heights[index]
-          : NaN;
-        if (row > 0 && column > 0) {
-          const northWest = index - size - 1;
-          addTriangle(northWest, index - 1, northWest + 1);
-          addTriangle(northWest + 1, index - 1, index);
+        const x = 2 * column + 1 - size;
+        const height = heights[index];
+        const altitude = height ? patch.base + patch.step * height : NaN;
+        addPoint((x / size) * patch.radius, (-y / size) * patch.radius, altitude);
+        if (height) {
+          states[index] = x * x + y * y < (size - 3) * (size - 3) ? VISIBLE : HIDDEN;
+          if (height > highest) highest = height;
         }
       }
     }
-    return { points, triangles: triangles.subarray(0, count) };
+    const border = patch.radius * (1 - 3 / size);
+    const top = patch.base + patch.step * highest;
+    // 1 is the lowest height
+    const bottom = patch.base + patch.step - BASE_HEIGHT * patch.radius;
+
+    // Two triangles per cell of the grid, and some more where the border divides them.
+    const terrain = new Uint32Array(3 * (2 * size * size + 8 * size));
+    let count = 0;
+    const wall = [];
+    const isVisible = (index) => states[index] === VISIBLE;
+
+    /** Adds the point at which the edge between two others crosses the border. */
+    function cut(a, b) {
+      // always in the same order, to get the same point for the triangles on both sides
+      if (a > b) return cut(b, a);
+      const distance = (index) => Math.hypot(points[3 * index], points[3 * index + 1]);
+      const t = (border - distance(a)) / (distance(b) - distance(a));
+      const mix = (axis) => (1 - t) * points[3 * a + axis] + t * points[3 * b + axis];
+      return addPoint(mix(0), mix(1), mix(2));
+    }
+
+    /** The terrain has to be on the left side of the line from a to b. */
+    function addWall(a, b) {
+      const belowA = addPoint(points[3 * a], points[3 * a + 1], bottom);
+      const belowB = addPoint(points[3 * b], points[3 * b + 1], bottom);
+      wall.push(a, belowA, b, b, belowA, belowB);
+    }
+
+    /** Adds a wall along an edge of the terrain if there is no data for the point behind it. */
+    function closeEdge(a, b, behind) {
+      if (states[behind] || !(isVisible(a) || isVisible(b))) return;
+      const start = isVisible(a) ? a : cut(a, b);
+      const end = isVisible(b) ? b : cut(a, b);
+      addWall(start, end);
+    }
+
+    function addTerrain(a, b, c) {
+      terrain[count++] = a;
+      terrain[count++] = b;
+      terrain[count++] = c;
+    }
+
+    /** Adds the part of a triangle that is within the border. */
+    function addTriangle(a, b, c) {
+      const visibleCount = isVisible(a) + isVisible(b) + isVisible(c);
+      if (visibleCount === 0) return;
+      if (visibleCount === 3) {
+        addTerrain(a, b, c);
+        return;
+      }
+      // One of the corners is alone on its side of the border. Start with that one.
+      const isAlone = (index) => isVisible(index) === (visibleCount === 1);
+      if (isAlone(b)) return addTriangle(b, c, a);
+      if (isAlone(c)) return addTriangle(c, a, b);
+      const ab = cut(a, b);
+      const ac = cut(a, c);
+      if (visibleCount === 1) {
+        addTerrain(a, ab, ac);
+        addWall(ab, ac);
+      } else {
+        addTerrain(ab, b, c);
+        addTerrain(ab, c, ac);
+        addWall(ac, ab);
+      }
+    }
+
+    for (let row = 1; row < size; row++) {
+      for (let column = 1; column < size; column++) {
+        const se = row * size + column;
+        const ne = se - size;
+        const sw = se - 1;
+        const nw = ne - 1;
+        const visibleCount = isVisible(nw) + isVisible(ne) + isVisible(sw) + isVisible(se);
+        if (visibleCount === 0) continue;
+        if (
+          visibleCount === 4 &&
+          states[sw - 1] && states[ne - size] && states[sw + size] && states[ne + 1]
+        ) {
+          // The same as below, but faster. This is the case for almost all cells.
+          addTerrain(nw, sw, ne);
+          addTerrain(ne, sw, se);
+          continue;
+        }
+        if (states[nw] && states[sw] && states[ne]) {
+          closeEdge(nw, sw, sw - 1);
+          closeEdge(sw, ne, se);
+          closeEdge(ne, nw, ne - size);
+          addTriangle(nw, sw, ne);
+        }
+        if (states[ne] && states[sw] && states[se]) {
+          closeEdge(ne, sw, nw);
+          closeEdge(sw, se, sw + size);
+          closeEdge(se, ne, ne + 1);
+          addTriangle(ne, sw, se);
+        }
+      }
+    }
+    return {
+      points: points.subarray(0, 3 * pointCount),
+      terrain: terrain.subarray(0, count),
+      wall: new Uint32Array(wall),
+      bottom,
+      top,
+    };
   }
 
   // --- camera ----------------------------------------------------------------------------
@@ -148,18 +265,11 @@
   /** Counterpart of src/camera.rs, which contains more explanations. */
   const CAMERA = { distance: 1.8, elevation: 10, fill: 0.96 };
 
-  /** Chooses the section such that the terrain is always completely visible. */
-  function fitCamera(points, radius, aspect) {
+  /** Chooses the section such that everything is always completely visible. */
+  function fitCamera({ points, bottom: lowest, top: highest }, radius, aspect) {
     const distance = CAMERA.distance * radius;
     const sin = Math.sin((CAMERA.elevation * Math.PI) / 180);
     const cos = Math.cos((CAMERA.elevation * Math.PI) / 180);
-    let lowest = Infinity;
-    let highest = -Infinity;
-    for (let i = 2; i < points.length; i += 3) {
-      // comparisons with NaN are always false
-      if (points[i] < lowest) lowest = points[i];
-      if (points[i] > highest) highest = points[i];
-    }
     const target = (lowest + highest) / 2;
 
     let width = 0;
@@ -167,7 +277,7 @@
     let top = -Infinity;
     for (let i = 0; i < points.length; i += 3) {
       const height = points[i + 2] - target;
-      if (height !== height) continue;
+      if (height !== height) continue; // NaN, as there is no data
       const r = Math.sqrt(points[i] * points[i] + points[i + 1] * points[i + 1]);
       const depth = distance - height * sin;
       width = Math.max(width, r / Math.sqrt(depth * depth - r * cos * (r * cos)));
@@ -208,8 +318,9 @@
     attribute vec3 point;
     uniform vec3 right, up, forward;
     uniform vec2 extent;
-    uniform float distance, target, shift, radius;
+    uniform float distance, target, shift, radius, bottom, top;
     varying vec2 position; // on the texture, from 0 to 1
+    varying float height; // from 0 at the bottom to 1 at the highest point
     void main() {
       vec3 p = vec3(point.xy, point.z - target);
       float depth = dot(p, forward) + distance;
@@ -221,17 +332,18 @@
         depth
       );
       position = 0.5 + vec2(point.x, -point.y) / (2.0 * radius);
+      height = (point.z - bottom) / (top - bottom);
     }`;
 
   const FRAGMENT_SHADER = `
     precision highp float;
     uniform sampler2D image;
-    uniform float visibleRadius;
+    uniform bool isWall;
     varying vec2 position;
+    varying float height;
     void main() {
-      // a smooth border instead of the steps of the grid
-      if (length(position - 0.5) > visibleRadius) discard;
-      gl_FragColor = texture2D(image, position);
+      vec3 wall = mix(vec3(${WALL[0]}), vec3(${WALL[1]}), height) / 255.0;
+      gl_FragColor = vec4(isWall ? wall : texture2D(image, position).rgb, 1.0);
     }`;
 
   /** Draws terrain on a canvas. Returns null if WebGL is not available. */
@@ -266,15 +378,20 @@
       uniforms[name] = gl.getUniformLocation(program, name);
     }
     gl.enable(gl.DEPTH_TEST);
-    gl.clearColor(...BACKGROUND, 1);
+    gl.enable(gl.CULL_FACE); // what is seen from behind is always hidden
+    gl.clearColor(...BACKGROUND.map((value) => value / 255), 1);
 
     function upload(patch) {
       const points = gl.createBuffer();
       gl.bindBuffer(gl.ARRAY_BUFFER, points);
       gl.bufferData(gl.ARRAY_BUFFER, patch.points, gl.STATIC_DRAW);
       const triangles = gl.createBuffer();
+      const { terrain, wall } = patch;
       gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, triangles);
-      gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, patch.triangles, gl.STATIC_DRAW);
+      const size = terrain.byteLength + wall.byteLength;
+      gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, size, gl.STATIC_DRAW);
+      gl.bufferSubData(gl.ELEMENT_ARRAY_BUFFER, 0, terrain);
+      gl.bufferSubData(gl.ELEMENT_ARRAY_BUFFER, terrain.byteLength, wall);
 
       const texture = gl.createTexture();
       gl.bindTexture(gl.TEXTURE_2D, texture);
@@ -323,14 +440,19 @@
         gl.uniform1f(uniforms.shift, camera.shift);
         for (const { patch, points, triangles, texture } of uploads) {
           gl.uniform1f(uniforms.radius, patch.radius);
-          gl.uniform1f(uniforms.visibleRadius, 0.5 - 1.5 / patch.grid);
+          gl.uniform1f(uniforms.bottom, patch.bottom);
+          gl.uniform1f(uniforms.top, patch.top);
           gl.bindTexture(gl.TEXTURE_2D, texture);
           gl.bindBuffer(gl.ARRAY_BUFFER, points);
           const location = gl.getAttribLocation(program, "point");
           gl.enableVertexAttribArray(location);
           gl.vertexAttribPointer(location, 3, gl.FLOAT, false, 0, 0);
           gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, triangles);
-          gl.drawElements(gl.TRIANGLES, patch.triangles.length, gl.UNSIGNED_INT, 0);
+          const { terrain, wall } = patch;
+          gl.uniform1i(uniforms.isWall, 0);
+          gl.drawElements(gl.TRIANGLES, terrain.length, gl.UNSIGNED_INT, 0);
+          gl.uniform1i(uniforms.isWall, 1);
+          gl.drawElements(gl.TRIANGLES, wall.length, gl.UNSIGNED_INT, terrain.byteLength);
         }
       },
     };
@@ -378,7 +500,6 @@
       scene.patches.map(async (patch) => ({
         ...createMesh(patch),
         radius: patch.radius,
-        grid: patch.grid,
         image: await loadImage(patch.texture),
       })),
     );
@@ -421,8 +542,8 @@
       if (camera && canvas.width === width && canvas.height === height) return true;
       canvas.width = width;
       canvas.height = height;
-      const [{ points, radius }] = patches;
-      camera = fitCamera(points, radius, width / height);
+      const [patch] = patches;
+      camera = fitCamera(patch, patch.radius, width / height);
       return true;
     }
 

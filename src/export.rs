@@ -14,6 +14,7 @@ use rayon::prelude::*;
 use crate::anki::{self, Card};
 use crate::camera::Orbit;
 use crate::files::{fingerprint, slug, write_atomically};
+use crate::mesh::Mesh;
 use crate::peaks::Peak;
 use crate::progress::Progress;
 use crate::render::render;
@@ -189,24 +190,22 @@ fn export_peak<'a>(
 
 fn draw_picture(patch: &Patch, settings: &Settings) -> Result<Vec<u8>> {
     let (width, height) = (settings.width, settings.height);
-    let view = Orbit::new(patch, width as f32 / height as f32).facing(START_HEADING);
-    webp::encode(
-        &render(patch, &view, width, height),
-        width,
-        height,
-        PICTURE_QUALITY,
-    )
+    let mesh = Mesh::new(patch);
+    let view = Orbit::new(&mesh, width as f32 / height as f32).facing(START_HEADING);
+    let picture = render(patch, &mesh, &view, width, height);
+    webp::encode(&picture, width, height, PICTURE_QUALITY)
 }
 
 fn draw_animation(patch: &Patch, settings: &Settings) -> Result<Vec<u8>> {
     let (width, height) = (settings.width, settings.height);
-    let orbit = Orbit::new(patch, width as f32 / height as f32);
+    let mesh = Mesh::new(patch);
+    let orbit = Orbit::new(&mesh, width as f32 / height as f32);
     let frames = (0..settings.frames)
         .into_par_iter()
         .map(|frame| {
             let turned = frame as f32 / settings.frames as f32;
             let view = orbit.facing(START_HEADING - 360.0 * turned);
-            let picture = render(patch, &view, width, height);
+            let picture = render(patch, &mesh, &view, width, height);
             webp::encode(&picture, width, height, ANIMATION_QUALITY)
         })
         .collect::<Result<Vec<_>>>()?;
@@ -218,6 +217,7 @@ fn draw_animation(patch: &Patch, settings: &Settings) -> Result<Vec<u8>> {
 mod test {
     use super::*;
     use crate::peaks;
+    use crate::render::{BACKGROUND, WALL};
     use crate::tiles::{synthetic, Tile};
     use std::collections::BTreeSet;
     use std::fs;
@@ -328,10 +328,12 @@ mod test {
 
     #[test]
     fn viewer_starts_with_the_same_picture() {
-        let heading = format!("const START_HEADING = {START_HEADING};");
-        assert!(viewer::SCRIPT.contains(&heading));
-        let [r, g, b] = crate::render::BACKGROUND;
-        let background = format!("const BACKGROUND = [{r} / 255, {g} / 255, {b} / 255];");
-        assert!(viewer::SCRIPT.contains(&background));
+        for constant in [
+            format!("const START_HEADING = {START_HEADING};"),
+            format!("const BACKGROUND = {BACKGROUND:?};"),
+            format!("const WALL = {WALL:?};"),
+        ] {
+            assert!(viewer::SCRIPT.contains(&constant), "{constant}");
+        }
     }
 }

@@ -116,7 +116,8 @@ Measured with AnkiDroid 2.25 on a Pixel 6a (2022), using the power sensors it ha
 component. `--sampling` sets the number of points per side. *Power* is what the card needs in
 addition to the same one with a still picture, which takes 0.3 to 0.4 W together with the
 display. *Outline* is how far the skyline is off on average compared to 2000 points, where the
-picture is 1133 pixels wide.
+picture is 1133 pixels wide. This was before there was a wall below the terrain, which adds
+2 % more triangles.
 
 | points   | triangles | file    | visible | GPU busy        | power  | outline    |
 |---------:|----------:|--------:|--------:|----------------:|-------:|-----------:|
@@ -154,8 +155,8 @@ times as many for three-d):
 | three-d, as it was used                  | 62 ms  |
 | wgpu, integrated graphics card           | 5 ms   |
 | wgpu, without graphics card (in Docker)  | 111 ms |
-| own renderer, all cores                  | 8 ms   |
+| own renderer, all cores                  | 10 ms  |
 
-Drawing a grid does not need much, so this is done in 200 lines of code
+Drawing a grid does not need much, so this is done in 240 lines of code
 ([src/render.rs](../src/render.rs)). As it is only necessary for the fallback, this is fast
 enough. In exchange, there is no need for a graphics card, drivers and a display server.

@@ -3,7 +3,7 @@
 //! The viewer (`viewer/viewer.js`) contains the same calculation, so that a rendered
 //! picture and the first frame of the viewer look the same.
 
-use crate::terrain::Patch;
+use crate::mesh::Mesh;
 
 /// How far the camera is away from the center, as a multiple of the radius.
 const DISTANCE: f32 = 1.8;
@@ -29,29 +29,21 @@ pub struct Orbit {
 }
 
 impl Orbit {
-    /// Chooses the section such that the terrain fills a picture of the given aspect
-    /// ratio (width / height), and nothing is cut off while turning.
-    pub fn new(patch: &Patch, aspect: f32) -> Self {
-        let distance = DISTANCE * patch.area.radius as f32;
+    /// Chooses the section such that the mesh fills a picture of the given aspect ratio
+    /// (width / height), and nothing is cut off while turning.
+    pub fn new(mesh: &Mesh, aspect: f32) -> Self {
+        let distance = DISTANCE * mesh.radius;
         let elevation = ELEVATION.to_radians().sin_cos();
-        let (lowest, highest) = patch
-            .heights
-            .iter()
-            .filter(|height| height.is_finite())
-            .fold((f32::MAX, f32::MIN), |(lowest, highest), height| {
-                (lowest.min(*height), highest.max(*height))
-            });
-        let target = (lowest + highest) / 2.0;
+        let target = (mesh.bottom + mesh.top) / 2.0;
 
         // While turning, every point moves on a circle around the center. Find the
         // largest values it reaches on the way.
         let (sin, cos) = elevation;
         let (mut width, mut bottom, mut top) = (0.0f32, f32::MAX, f32::MIN);
-        for (index, height) in patch.heights.iter().enumerate() {
+        for [x, y, height] in &mesh.points {
             if !height.is_finite() {
                 continue;
             }
-            let (x, y) = patch.position(index / patch.grid, index % patch.grid);
             let radius = (x * x + y * y).sqrt();
             let height = height - target;
             let depth = distance - height * sin;
@@ -115,20 +107,21 @@ impl View {
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::terrain::Patch;
 
     /// A cone with a small second summit in the north east.
-    fn patch() -> Patch {
+    fn mesh() -> Mesh {
         let height = |x: f32, y: f32| {
             let cone = 2500.0 - 0.4 * x.hypot(y);
             let summit = 1500.0 - (x - 2000.0).hypot(y - 2000.0);
             cone.max(summit)
         };
-        Patch::synthetic(5000, 101, 1, height, |_, _| [0; 3])
+        Mesh::new(&Patch::synthetic(5000, 101, 1, height, |_, _| [0; 3]))
     }
 
     #[test]
     fn picture_is_not_mirrored() {
-        let orbit = Orbit::new(&patch(), 1.5);
+        let orbit = Orbit::new(&mesh(), 1.5);
         let (north, east) = ([0.0, 3000.0, 1000.0], [3000.0, 0.0, 1000.0]);
         let south = [0.0, -3000.0, 1000.0];
 
@@ -147,22 +140,21 @@ mod test {
 
     #[test]
     fn higher_points_are_further_up() {
-        let view = Orbit::new(&patch(), 1.5).facing(123.0);
+        let view = Orbit::new(&mesh(), 1.5).facing(123.0);
         assert!(view.project([0.0, 0.0, 2500.0])[1] > view.project([0.0, 0.0, 500.0])[1]);
     }
 
     #[test]
-    fn terrain_fits_exactly() {
-        let patch = patch();
+    fn everything_fits_exactly() {
+        let mesh = mesh();
         for aspect in [0.5, 1.0, 1.6, 4.0, 10.0] {
-            let orbit = Orbit::new(&patch, aspect);
+            let orbit = Orbit::new(&mesh, aspect);
             let (mut x_max, mut y_min, mut y_max) = (0.0f32, f32::MAX, f32::MIN);
             for heading in 0..360 {
                 let view = orbit.facing(heading as f32);
-                for (index, height) in patch.heights.iter().enumerate() {
-                    if height.is_finite() {
-                        let (x, y) = patch.position(index / patch.grid, index % patch.grid);
-                        let [x, y, depth] = view.project([x, y, *height]);
+                for point in &mesh.points {
+                    if point[2].is_finite() {
+                        let [x, y, depth] = view.project(*point);
                         assert!(depth > 0.0);
                         x_max = x_max.max(x.abs());
                         y_min = y_min.min(y);

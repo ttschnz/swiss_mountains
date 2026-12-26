@@ -7,13 +7,14 @@
 //! 3. [terrain]: combine them to a piece of terrain
 //! 4. [export]: turn it into files for the card, with the help of
 //!    - [viewer]: terrain that is drawn on the device
-//!    - [camera], [render] and [webp]: pictures of it
+//!    - [mesh], [camera], [render] and [webp]: pictures of it
 //! 5. [anki]: put everything in a deck
 
 pub mod anki;
 pub mod camera;
 pub mod export;
 pub mod files;
+pub mod mesh;
 pub mod peaks;
 mod progress;
 pub mod render;
