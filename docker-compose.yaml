@@ -1,11 +1,8 @@
 services:
   swiss_mountains:
     build: .
-    devices:
-      - /dev/dri:/dev/dri
-    environment:
-      - DISPLAY=${DISPLAY}
+    command: --region Graubünden
     volumes:
-      - /tmp/.X11-unix:/tmp/.X11-unix
-      - ./cache:/app/cache
-      - ./gifs:/app/gifs
+      # Where to store the downloaded data, the files for the cards and the decks. Can be
+      # set in a file called .env, e.g. SWISS_MOUNTAINS_DATA=/mnt/large_disk/mountains
+      - ${SWISS_MOUNTAINS_DATA:-.}:/data

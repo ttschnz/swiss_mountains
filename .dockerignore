@@ -1,0 +1,7 @@
+# only what is needed to build the program
+*
+!Cargo.toml
+!Cargo.lock
+!data/*.csv
+!data/*.txt
+!src

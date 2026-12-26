@@ -1,19 +1,21 @@
-FROM nixos/nix:2.32.1
-
+FROM rust:1-slim-trixie AS build
 WORKDIR /app
 
-COPY shell.nix ./
+# Build the dependencies on their own, so this only happens again if they change
+COPY Cargo.toml Cargo.lock ./
+RUN mkdir src \
+    && touch src/lib.rs \
+    && echo 'fn main() {}' > src/main.rs \
+    && cargo build --release --locked
 
-RUN nix-shell --run "cargo init ."
+COPY data/peaks.csv data/swissalti3d.txt data/swissimage.txt data/
+COPY src src
+RUN touch src/lib.rs src/main.rs && cargo build --release --locked
 
-RUN touch ./src/lib.rs
-
-COPY Cargo.toml Cargo.lock build.rs ./
-
-RUN nix-shell --run "cargo build --release"
-
-COPY src ./src
-
-RUN nix-shell --run "cargo build --release"
-
-CMD ["nix-shell", "--run", "/app/target/release/swiss_mountains_rs -- --region Bern"]
+FROM debian:trixie-slim
+COPY --from=build /app/target/release/swiss_mountains_rs /usr/local/bin/
+# everything is stored here: downloaded data, files for the cards, and decks
+VOLUME /data
+WORKDIR /data
+ENTRYPOINT ["swiss_mountains_rs"]
+CMD ["--help"]
