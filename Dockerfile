@@ -8,7 +8,7 @@ RUN mkdir src \
     && echo 'fn main() {}' > src/main.rs \
     && cargo build --release --locked
 
-COPY data/peaks.csv data/swissalti3d.txt data/swissimage.txt data/
+COPY data/*.csv data/*.txt data/*.webp data/
 COPY src src
 RUN touch src/lib.rs src/main.rs && cargo build --release --locked
 

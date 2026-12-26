@@ -13,9 +13,9 @@ Ideas for later. The format of the cards was chosen with them in mind:
 ## Bugs
 - [x] **Seeing under the mesh** When the border of the mesh is higher than something on the inside, the underside of the world is rendered aswell. This could maybe be fixed through 1) a wall on the side or 2) checking the direction for each rendered triangles
 
-  Solved with a wall ([src/mesh.rs](../src/mesh.rs)). It is also there where the terrain
-  ends at the national border. As the terrain is closed now, triangles that face away from
-  the camera are skipped too.
+  Solved with a wall ([src/mesh.rs](../src/mesh.rs)). As the terrain is closed now, triangles
+  that face away from the camera are skipped too. Since there are surroundings (see below),
+  the wall is only visible in older decks.
 
 ## Ideas
 
@@ -73,17 +73,33 @@ Ideas for later. The format of the cards was chosen with them in mind:
   only allows 20 of them per minute, which is not enough for whole cantons
   ([more about this](performance.md#map-on-the-answer)).
 
-- [ ] **Sun, sky and heading.** Add a sky and/or a sun to the background to make it more
+- [x] **Sun, sky and heading.** Add a sky and/or a sun to the background to make it more
   realistic, and a heading indicator (e.g. a north arrow).
 
-  The sky can be drawn in `draw()` before the terrain. `cameraAxes()` tells for each
-  pixel in which direction it is, and the heading is known anyway.
+  The aerial images contain shadows, so the *sun* is where it was when they were taken. The
+  time of every flight is public, and `examples/update_data.rs` calculates the position for
+  each peak. Where only one flight is possible, the direction differs by 2° (median) from the
+  one of the shadows. But over about every tenth peak, there were flights on several days, and
+  it is not published which image was used. The last one fits to the shadows in two of three
+  cases, so this is the one that counts. As the sun was always at least 35° high, it would
+  never be visible, so it is drawn at a twelfth of its height.
+
+  The colors of the *sky* ([src/sky.rs](../src/sky.rs)) come from photos above Swiss mountains.
+  The formula differs from them by 2 to 4 of 255 levels on average.
+
+  With only a sky, the terrain was floating in the air. So there are *surroundings* now, which
+  reach up to the horizon ([src/surroundings.rs](../src/surroundings.rs)). They get coarser and
+  more blurred with the distance, and disappear in haze. With the detailed tiles, this would
+  be a download of 1.4 GB for the Niesen. Instead, two coarse images of Switzerland and the
+  countries around it are part of the program, which are 2 MB together. Mountains between the
+  camera and the terrain are lowered while drawing, so they never hide it.
 
 - [ ] **Panorama view.** Switch from orbiting around a peak to the view *from* that peak.
   Advanced: needs terrain far beyond the current radius.
 
-  `patches` in the scene is a list, and the viewer draws all of them. So there can be
-  additional ones that cover a larger area at a lower resolution. A possible source is
+  The surroundings are not detailed enough for this. But `patches` in the scene is a list, and
+  the viewer draws all of them. So there can be additional ones that cover a larger area at a
+  lower resolution. A possible source is
   [swissALTIRegio](https://www.swisstopo.admin.ch/en/height-model-swissaltiregio) with
   10 m per pixel, as another `Dataset` in [tiles](../src/tiles/mod.rs). The larger
   patches need a hole where there is a better one. `fitCamera()` only knows the orbit
@@ -91,9 +107,10 @@ Ideas for later. The format of the cards was chosen with them in mind:
 
 ## Known limitations
 
-- The terrain ends at the national border, so e.g. the southern side of the Matterhorn is
-  missing. swissALTIRegio covers the neighbouring countries as well, but there are no
-  aerial images of them.
+- Behind the national border, the terrain is as coarse as the surroundings, so e.g. the
+  southern side of the Matterhorn is blurred. There would be more detailed data of the
+  neighbouring countries: heights every 10 m in swissALTIRegio, and images with 5 m per pixel
+  in [SWISSIMAGE Background](https://data.geo.admin.ch/browser/#/collections/ch.swisstopo.swissimage).
 - The viewer has not been tested on iOS yet, and on Android only with a Pixel 6a.
 - Gestures of the app also take effect when swiping over the mountain. Only the new study
   screen of AnkiDroid allows a card to prevent this, with the class `tappable`. In the classic

@@ -2,7 +2,8 @@
 //!
 //! The terrain on its own is infinitely thin. Wherever its border is higher than what is
 //! behind it, one would see it from below. With the wall, it looks like a solid model. The
-//! wall also surrounds areas without data, e.g. behind the national border.
+//! wall also surrounds areas without data. Where there are [surroundings](crate::surroundings),
+//! only small parts of the wall are visible, in gaps between them and the terrain.
 //!
 //! The viewer (`viewer/viewer.js`) creates exactly the same triangles.
 

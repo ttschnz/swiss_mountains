@@ -21,9 +21,15 @@
   "use strict";
 
   const FORMAT_VERSION = 1;
-  /** The colors have to be the same as in src/render.rs, which contains more explanations. */
-  const BACKGROUND = [10, 10, 13];
-  const WALL = [[26, 26, 30], [92, 90, 90]];
+  /**
+   * Colors of the wall around the terrain, at its lower end and at the altitude of the highest
+   * point. It is only visible in decks that do not contain the surroundings yet.
+   */
+  const WALL = [[44, 46, 52], [118, 116, 114]];
+  /** Where the sun usually was, for decks that do not contain it yet. */
+  const DEFAULT_SUN = [155, 50];
+  /** The sun is drawn this many times lower than it was. The same as in src/sky.rs. */
+  const SUN_SCALE = 12;
   /** The compass direction at the start. The same as in the picture. */
   const START_HEADING = 270;
   const DEGREES_PER_SECOND = 10;
@@ -270,6 +276,44 @@
     };
   }
 
+  /**
+   * Returns rings around the terrain as triangles between points, and a wall below the first
+   * one. The points also contain the altitude of the terrain in the same direction.
+   * `coordinates` are their positions on the image, from 0 to 1. Counterpart of
+   * src/surroundings.rs, which contains more explanations.
+   */
+  function createSurroundings({ radius, rings, sectors, base, step, heights, overlap }) {
+    const [first, last] = radius;
+    const values = decodeBase64(heights);
+    // Each line of points is a ring, except for the first one, where the wall ends. The first
+    // point of a line is needed twice, once for each side of the image.
+    const lines = rings + 2;
+    const points = new Float32Array(4 * lines * (sectors + 1));
+    const coordinates = new Float32Array(2 * lines * (sectors + 1));
+    const triangles = new Uint32Array(6 * (lines - 1) * sectors);
+    let count = 0;
+    for (let line = 0, index = 0; line < lines; line++) {
+      const ring = Math.max(line - 1, 0);
+      const distance = first * Math.pow(last / first, ring / rings);
+      for (let sector = 0; sector <= sectors; sector++, index++) {
+        const angle = (2 * Math.PI * sector) / sectors;
+        const [x, y] = [distance * Math.sin(angle), distance * Math.cos(angle)];
+        const altitude = line === 0
+          ? base - 0.02 * first
+          : base + step * values[ring * sectors + (sector % sectors)];
+        points.set([x, y, altitude, base + step * values[sector % sectors]], 4 * index);
+        const column = overlap + ((1 - 2 * overlap) * sector) / sectors;
+        coordinates.set([column, ring / rings], 2 * index);
+        if (line < lines - 1 && sector < sectors) {
+          const [a, b, c, d] = [index, index + 1, index + sectors + 1, index + sectors + 2];
+          triangles.set([a, b, c, b, d, c], count);
+          count += 6;
+        }
+      }
+    }
+    return { points, coordinates, triangles };
+  }
+
   // --- camera ----------------------------------------------------------------------------
 
   /** Counterpart of src/camera.rs, which contains more explanations. */
@@ -364,23 +408,31 @@
 
   // --- drawing ---------------------------------------------------------------------------
 
-  const VERTEX_SHADER = `
-    attribute vec3 point;
+  /** Where a point is in the picture. `w` is its distance. */
+  const PROJECTION = `
     uniform vec3 right, up, forward;
     uniform vec2 extent;
-    uniform float distance, target, shift, radius, bottom, top;
-    varying vec2 position; // on the texture, from 0 to 1
-    varying float height; // from 0 at the bottom to 1 at the highest point
-    void main() {
+    uniform float distance, target, shift;
+    vec4 project(vec3 point) {
       vec3 p = vec3(point.xy, point.z - target);
       float depth = dot(p, forward) + distance;
-      float near = 0.1 * distance, far = 3.0 * distance;
-      gl_Position = vec4(
+      float near = 0.03 * distance, far = 6.0 * distance;
+      return vec4(
         dot(p, right) / extent.x,
         (dot(p, up) - shift * depth) / extent.y,
         (depth * (far + near) - 2.0 * far * near) / (far - near),
         depth
       );
+    }`;
+
+  const VERTEX_SHADER = `
+    attribute vec3 point;
+    uniform float radius, bottom, top;
+    varying vec2 position; // on the texture, from 0 to 1
+    varying float height; // from 0 at the bottom to 1 at the highest point
+    ${PROJECTION}
+    void main() {
+      gl_Position = project(point);
       position = 0.5 + vec2(point.x, -point.y) / (2.0 * radius);
       height = (point.z - bottom) / (top - bottom);
     }`;
@@ -396,7 +448,104 @@
       gl_FragColor = vec4(isWall ? wall : texture2D(image, position).rgb, 1.0);
     }`;
 
-  /** Draws terrain on a canvas. Returns null if WebGL is not available. */
+  const SKY_VERTEX_SHADER = `
+    attribute vec2 position; // in the picture, from -1 to 1
+    uniform vec3 right, up, forward;
+    uniform vec2 extent;
+    uniform float shift;
+    varying vec3 direction;
+    void main() {
+      gl_Position = vec4(position, 1.0, 1.0); // behind everything else
+      direction = forward + position.x * extent.x * right + (position.y * extent.y + shift) * up;
+    }`;
+
+  /** Counterpart of src/sky.rs, which contains more explanations. */
+  const SKY_COLOR = `
+    uniform vec3 sun; // its direction
+    vec3 skyColor(vec3 direction) {
+      vec3 d = normalize(direction);
+      float height = degrees(d.z) + 1.5;
+      height = (height + sqrt(height * height + 2.0)) / 2.0;
+      height /= sqrt(1.0 + height * height / 256.0);
+      vec3 light = vec3(2.0, 5.5, 11.5) / (height + vec3(1.5, 2.5, 3.5));
+      float angle = degrees(length(d - sun));
+      light += vec3(0.9, 1.5, 3.0) * exp(-angle / 22.0); // glow
+      light += 4.0 / (angle * angle + 0.1); // glare
+      return 1.0 - exp(-light);
+    }`;
+
+  const SKY_FRAGMENT_SHADER = `
+    precision highp float;
+    varying vec3 direction;
+    ${SKY_COLOR}
+    void main() {
+      gl_FragColor = vec4(skyColor(direction), 1.0);
+    }`;
+
+  const SURROUNDINGS_VERTEX_SHADER = `
+    attribute vec4 point; // the last value is the altitude of the terrain in this direction
+    attribute vec2 coordinate;
+    uniform float radius, border; // of the terrain
+    varying vec2 position; // on the image, from 0 to 1
+    varying vec3 direction;
+    varying float haze; // increases linearly from 0 to 1
+    ${PROJECTION}
+    /**
+     * Mountains between the camera and the terrain are lowered, so they do not hide it.
+     * Counterpart of View::visible_altitude in src/camera.rs.
+     */
+    float visibleAltitude() {
+      vec3 camera = -distance * forward;
+      float front = dot(normalize(point.xy), normalize(camera.xy));
+      float progress = (length(point.xy) - border) / (length(camera.xy) - border);
+      float below = target + camera.z - 0.07 * distance;
+      float limit = mix(point.w, below, clamp(progress, 0.0, 1.0));
+      return mix(point.z, min(point.z, limit), clamp((front - 0.2) / 0.4, 0.0, 1.0));
+    }
+    void main() {
+      vec3 visible = vec3(point.xy, visibleAltitude());
+      gl_Position = project(visible);
+      position = coordinate;
+      direction = vec3(visible.xy, visible.z - target) + distance * forward;
+      haze = (gl_Position.w / radius - 1.8) / 8.0;
+    }`;
+
+  const SURROUNDINGS_FRAGMENT_SHADER = `
+    precision highp float;
+    uniform sampler2D image;
+    varying vec2 position;
+    varying vec3 direction;
+    varying float haze;
+    ${SKY_COLOR}
+    void main() {
+      float clear = 1.0 - clamp(haze, 0.0, 1.0);
+      vec3 color = texture2D(image, position).rgb;
+      gl_FragColor = vec4(mix(skyColor(direction), color, clear * clear * clear), 1.0);
+    }`;
+
+  /** Returns a program and the locations of its uniforms, or null if that is not possible. */
+  function createProgram(gl, vertexShader, fragmentShader) {
+    const program = gl.createProgram();
+    for (const [type, source] of [
+      [gl.VERTEX_SHADER, vertexShader],
+      [gl.FRAGMENT_SHADER, fragmentShader],
+    ]) {
+      const shader = gl.createShader(type);
+      gl.shaderSource(shader, source);
+      gl.compileShader(shader);
+      gl.attachShader(program, shader);
+    }
+    gl.linkProgram(program);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) return null;
+    const uniforms = {};
+    for (let i = 0; i < gl.getProgramParameter(program, gl.ACTIVE_UNIFORMS); i++) {
+      const { name } = gl.getActiveUniform(program, i);
+      uniforms[name] = gl.getUniformLocation(program, name);
+    }
+    return { program, uniforms };
+  }
+
+  /** Draws a mountain on a canvas. Returns null if WebGL is not available. */
   function createRenderer(canvas) {
     const options = { alpha: false, antialias: true, powerPreference: "low-power" };
     const gl = canvas.getContext("webgl2", options) || canvas.getContext("webgl", options);
@@ -409,32 +558,50 @@
     // more than 65536 points
     if (!isVersion2 && !gl.getExtension("OES_element_index_uint")) return null;
 
-    const program = gl.createProgram();
-    for (const [type, source] of [
-      [gl.VERTEX_SHADER, VERTEX_SHADER],
-      [gl.FRAGMENT_SHADER, FRAGMENT_SHADER],
-    ]) {
-      const shader = gl.createShader(type);
-      gl.shaderSource(shader, source);
-      gl.compileShader(shader);
-      gl.attachShader(program, shader);
-    }
-    gl.linkProgram(program);
-    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) return null;
-    gl.useProgram(program);
-    const uniforms = {};
-    for (let i = 0; i < gl.getProgramParameter(program, gl.ACTIVE_UNIFORMS); i++) {
-      const { name } = gl.getActiveUniform(program, i);
-      uniforms[name] = gl.getUniformLocation(program, name);
-    }
+    const terrainProgram = createProgram(gl, VERTEX_SHADER, FRAGMENT_SHADER);
+    const skyProgram = createProgram(gl, SKY_VERTEX_SHADER, SKY_FRAGMENT_SHADER);
+    const surroundingsProgram = createProgram(
+      gl,
+      SURROUNDINGS_VERTEX_SHADER,
+      SURROUNDINGS_FRAGMENT_SHADER,
+    );
+    if (!terrainProgram || !skyProgram || !surroundingsProgram) return null;
     gl.enable(gl.DEPTH_TEST);
+    gl.depthFunc(gl.LEQUAL); // the sky is as far away as possible
     gl.enable(gl.CULL_FACE); // what is seen from behind is always hidden
-    gl.clearColor(...BACKGROUND.map((value) => value / 255), 1);
+    /** A triangle that covers the whole picture. */
+    const everything = createBuffer(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]));
+
+    function createBuffer(type, content) {
+      const buffer = gl.createBuffer();
+      gl.bindBuffer(type, buffer);
+      gl.bufferData(type, content, gl.STATIC_DRAW);
+      return buffer;
+    }
+
+    function createTexture(image) {
+      const texture = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, texture);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, image);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      return texture;
+    }
+
+    function uploadSurroundings({ radius, points, coordinates, triangles, image }) {
+      return {
+        border: radius[0],
+        count: triangles.length,
+        points: createBuffer(gl.ARRAY_BUFFER, points),
+        coordinates: createBuffer(gl.ARRAY_BUFFER, coordinates),
+        triangles: createBuffer(gl.ELEMENT_ARRAY_BUFFER, triangles),
+        texture: createTexture(image),
+      };
+    }
 
     function upload(patch) {
-      const points = gl.createBuffer();
-      gl.bindBuffer(gl.ARRAY_BUFFER, points);
-      gl.bufferData(gl.ARRAY_BUFFER, patch.points, gl.STATIC_DRAW);
+      const points = createBuffer(gl.ARRAY_BUFFER, patch.points);
       const triangles = gl.createBuffer();
       const { terrain, wall } = patch;
       gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, triangles);
@@ -443,11 +610,7 @@
       gl.bufferSubData(gl.ELEMENT_ARRAY_BUFFER, 0, terrain);
       gl.bufferSubData(gl.ELEMENT_ARRAY_BUFFER, terrain.byteLength, wall);
 
-      const texture = gl.createTexture();
-      gl.bindTexture(gl.TEXTURE_2D, texture);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, patch.image);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      const texture = createTexture(patch.image);
       const isPowerOfTwo = (patch.image.width & (patch.image.width - 1)) === 0;
       if (isVersion2 || isPowerOfTwo) {
         gl.generateMipmap(gl.TEXTURE_2D);
@@ -459,51 +622,143 @@
           const parameter = anisotropy.TEXTURE_MAX_ANISOTROPY_EXT;
           gl.texParameterf(gl.TEXTURE_2D, parameter, Math.min(limit, 8));
         }
-      } else {
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
       }
       return { patch, points, triangles, texture };
     }
 
+    /** Selects a program, and passes on what they have in common. */
+    function use({ program, uniforms }, camera, { right, up, forward }) {
+      gl.useProgram(program);
+      // The others may have more attributes. If they were still enabled after deleting their
+      // buffers, nothing would be drawn anymore.
+      gl.disableVertexAttribArray(0);
+      gl.disableVertexAttribArray(1);
+      gl.uniform3fv(uniforms.right, right);
+      gl.uniform3fv(uniforms.up, up);
+      gl.uniform3fv(uniforms.forward, forward);
+      gl.uniform2fv(uniforms.extent, camera.extent);
+      gl.uniform1f(uniforms.shift, camera.shift);
+      gl.uniform1f(uniforms.distance, camera.distance);
+      gl.uniform1f(uniforms.target, camera.target);
+    }
+
+    /** Uses the numbers in a buffer for an attribute, `size` of them for each point. */
+    function setAttribute({ program }, name, buffer, size) {
+      const location = gl.getAttribLocation(program, name);
+      gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+      gl.enableVertexAttribArray(location);
+      gl.vertexAttribPointer(location, size, gl.FLOAT, false, 0, 0);
+    }
+
     let uploads = [];
+    /** Older decks do not contain any. */
+    let surroundings = null;
+    let sun = null;
     return {
       frameTime: hasGpu ? FRAME_TIME : FRAME_TIME_WITHOUT_GPU,
-      /** Replaces the terrain. */
-      setPatches(patches) {
-        for (const { points, triangles, texture } of uploads) {
-          gl.deleteBuffer(points);
-          gl.deleteBuffer(triangles);
-          gl.deleteTexture(texture);
+      /** Replaces everything that is visible. */
+      setMountain(mountain) {
+        for (const old of surroundings ? [...uploads, surroundings] : uploads) {
+          gl.deleteBuffer(old.points);
+          gl.deleteBuffer(old.triangles);
+          if (old.coordinates) gl.deleteBuffer(old.coordinates);
+          gl.deleteTexture(old.texture);
         }
-        uploads = patches.map(upload);
+        uploads = mountain.patches.map(upload);
+        surroundings = mountain.surroundings && uploadSurroundings(mountain.surroundings);
+        const [azimuth, elevation] = mountain.sun;
+        sun = cameraAxes(azimuth, -elevation / SUN_SCALE).forward;
       },
       draw(camera, heading) {
         gl.viewport(0, 0, canvas.width, canvas.height);
         gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-        const { right, up, forward } = cameraAxes(heading, camera.elevation);
-        gl.uniform3fv(uniforms.right, right);
-        gl.uniform3fv(uniforms.up, up);
-        gl.uniform3fv(uniforms.forward, forward);
-        gl.uniform2fv(uniforms.extent, camera.extent);
-        gl.uniform1f(uniforms.distance, camera.distance);
-        gl.uniform1f(uniforms.target, camera.target);
-        gl.uniform1f(uniforms.shift, camera.shift);
+        const axes = cameraAxes(heading, camera.elevation);
+        use(terrainProgram, camera, axes);
+        const { uniforms } = terrainProgram;
         for (const { patch, points, triangles, texture } of uploads) {
           gl.uniform1f(uniforms.radius, patch.radius);
           gl.uniform1f(uniforms.bottom, patch.bottom);
           gl.uniform1f(uniforms.top, patch.top);
           gl.bindTexture(gl.TEXTURE_2D, texture);
-          gl.bindBuffer(gl.ARRAY_BUFFER, points);
-          const location = gl.getAttribLocation(program, "point");
-          gl.enableVertexAttribArray(location);
-          gl.vertexAttribPointer(location, 3, gl.FLOAT, false, 0, 0);
+          setAttribute(terrainProgram, "point", points, 3);
           gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, triangles);
           const { terrain, wall } = patch;
           gl.uniform1i(uniforms.isWall, 0);
           gl.drawElements(gl.TRIANGLES, terrain.length, gl.UNSIGNED_INT, 0);
-          gl.uniform1i(uniforms.isWall, 1);
+          // With surroundings, it only fills small gaps between them and the terrain. They are
+          // not visible if it has the colors of the terrain above it.
+          gl.uniform1i(uniforms.isWall, surroundings ? 0 : 1);
           gl.drawElements(gl.TRIANGLES, wall.length, gl.UNSIGNED_INT, terrain.byteLength);
         }
+
+        // these come last, so nothing has to be drawn where they are hidden
+        if (surroundings) {
+          use(surroundingsProgram, camera, axes);
+          gl.uniform1f(surroundingsProgram.uniforms.radius, uploads[0].patch.radius);
+          gl.uniform1f(surroundingsProgram.uniforms.border, surroundings.border);
+          gl.uniform3fv(surroundingsProgram.uniforms.sun, sun);
+          gl.bindTexture(gl.TEXTURE_2D, surroundings.texture);
+          setAttribute(surroundingsProgram, "point", surroundings.points, 4);
+          setAttribute(surroundingsProgram, "coordinate", surroundings.coordinates, 2);
+          gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, surroundings.triangles);
+          gl.drawElements(gl.TRIANGLES, surroundings.count, gl.UNSIGNED_INT, 0);
+        }
+        use(skyProgram, camera, axes);
+        gl.uniform3fv(skyProgram.uniforms.sun, sun);
+        setAttribute(skyProgram, "position", everything, 2);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+      },
+    };
+  }
+
+  // --- compass ---------------------------------------------------------------------------
+
+  /** Its diameter and its distance from the edges, relative to the width of the picture. */
+  const COMPASS = { size: 0.09, margin: 0.02 };
+
+  /** Its left, upper, right and lower edge in a picture of the given width. */
+  function compassArea(width) {
+    const { size, margin } = COMPASS;
+    return [1 - margin - size, margin, 1 - margin, margin + size].map((edge) => edge * width);
+  }
+
+  /**
+   * Shows where the north is on a map whose top is where the camera looks to. The picture
+   * contains the same one, see src/compass.rs.
+   *
+   * The styles are not in card.css, because AnkiDroid still uses the old ones for a while when
+   * a newer deck was imported.
+   */
+  function createCompass() {
+    const element = document.createElement("div");
+    element.className = "compass";
+    element.style.cssText = `position: absolute; top: 0; right: 0; pointer-events: none;
+      width: ${100 * COMPASS.size}%; margin: ${100 * COMPASS.margin}%`;
+    element.innerHTML = `
+      <svg viewBox="-1 -1 2 2" style="display: block; overflow: visible">
+        <circle r="1" fill="#0d1b2a" fill-opacity="0.45" />
+        <g>
+          <path d="M 0 -0.42 L 0.2 0.17 H -0.2 Z" fill="#e8402f" />
+          <path d="M 0 0.76 L 0.2 0.17 H -0.2 Z" fill="#fff" />
+        </g>
+        <path
+          d="M -0.11 0.15 V -0.15 L 0.11 0.15 V -0.15"
+          fill="none" stroke="#fff" stroke-width="0.09" stroke-linecap="square"
+        />
+      </svg>`;
+    const needle = element.querySelector("g");
+    const letter = element.querySelector("svg > path");
+    return {
+      element,
+      hide() {
+        element.style.visibility = "hidden";
+      },
+      show(heading) {
+        const h = (heading * Math.PI) / 180;
+        const [x, y] = [-0.68 * Math.sin(h), -0.68 * Math.cos(h)];
+        needle.setAttribute("transform", `rotate(${-heading})`);
+        letter.setAttribute("transform", `translate(${x} ${y})`); // always upright
+        element.style.visibility = "visible";
       },
     };
   }
@@ -925,7 +1180,7 @@
       const views = [];
       for (let i = 0; i < DIRECTIONS; i++) {
         const axes = cameraAxes((360 * i) / DIRECTIONS, camera.elevation);
-        views.push({ camera, axes, width, height, obstacles: [] });
+        views.push({ camera, axes, width, height, obstacles: [compassArea(width)] });
       }
       for (const pin of getVisiblePins()) {
         const { label, position } = pin;
@@ -975,7 +1230,7 @@
         maxMove = (MAX_MOVE * (turned + tilted) * DIRECTIONS) / 360;
       }
       const axes = cameraAxes(heading, camera.elevation);
-      const view = { camera, axes, width, height, obstacles: [] };
+      const view = { camera, axes, width, height, obstacles: [compassArea(width)] };
       // rounded, as every tiny difference would be some work for the browser
       const translate = (x, y) => `translate(${x.toFixed(2)}px, ${y.toFixed(2)}px)`;
       for (const pin of getVisiblePins()) {
@@ -1092,9 +1347,18 @@
     );
     const [{ points }] = patches;
     const [{ grid, radius }] = scene.patches;
-    // older decks do not contain any peaks
-    const pins = createPins(scene.peaks || [], { points, grid, radius }, canvas);
-    return { patches, pins };
+    const { surroundings, sun } = scene;
+    return {
+      patches,
+      // older decks do not contain any peaks, surroundings or the sun
+      pins: createPins(scene.peaks || [], { points, grid, radius }, canvas),
+      surroundings: surroundings && {
+        ...createSurroundings(surroundings),
+        radius: surroundings.radius,
+        image: await loadImage(surroundings.image),
+      },
+      sun: sun || DEFAULT_SUN,
+    };
   }
 
   /**
@@ -1105,11 +1369,11 @@
   function createViewer() {
     const canvas = document.createElement("canvas");
     const motion = createMotion(canvas, start);
+    const compass = createCompass();
     let renderer = createRenderer(canvas);
     /** The current mountain. */
     let name = null;
-    let patches = null;
-    let pins = null;
+    let mountain = null;
     let camera = null;
     let lastFrame = 0;
     let isRunning = false;
@@ -1118,11 +1382,12 @@
       // happens on phones when switching to another app
       event.preventDefault();
       renderer = null;
+      compass.hide();
       if (canvas.parentElement) canvas.parentElement.classList.remove("live");
     });
     canvas.addEventListener("webglcontextrestored", () => {
       renderer = createRenderer(canvas);
-      if (renderer && patches) renderer.setPatches(patches);
+      if (renderer && mountain) renderer.setMountain(mountain);
       start();
     });
     window.addEventListener("resize", start); // it may stand still
@@ -1139,14 +1404,14 @@
         canvas.width = width;
         canvas.height = height;
       }
-      const [{ outline, radius }] = patches;
+      const [{ outline, radius }] = mountain.patches;
       camera = fitCamera(outline, radius, width / height, elevation);
       return true;
     }
 
     function frame(now) {
       // Stop if the card is gone or was replaced by the picture.
-      if (!canvas.isConnected || !renderer || !patches) {
+      if (!canvas.isConnected || !renderer || !mountain) {
         isRunning = false;
         return;
       }
@@ -1156,7 +1421,8 @@
       if (now - lastFrame >= frameTime && updateCamera(elevation)) {
         lastFrame = now;
         renderer.draw(camera, heading);
-        pins.update(camera, heading, canvas.clientWidth, canvas.clientHeight);
+        mountain.pins.update(camera, heading, canvas.clientWidth, canvas.clientHeight);
+        compass.show(heading);
         canvas.parentElement.classList.add("live");
         isRunning = isMoving; // otherwise, there is nothing to do until the next swipe
       }
@@ -1174,14 +1440,14 @@
 
     function load(newName) {
       name = newName;
-      patches = null;
+      mountain = null;
       loading = loadMountain(newName, canvas).then(
-        (mountain) => {
+        (newMountain) => {
           // The next card may already be visible.
           if (name !== newName) return;
-          ({ patches, pins } = mountain);
+          mountain = newMountain;
           camera = null;
-          if (renderer) renderer.setPatches(patches);
+          if (renderer) renderer.setMountain(mountain);
         },
         (error) => {
           if (name === newName) name = null; // so that it can be tried again
@@ -1200,8 +1466,11 @@
         await loading;
         if (name !== newName || !container.isConnected) return;
         container.appendChild(canvas);
-        container.appendChild(pins.element);
-        pins.reveal(isAnswer());
+        container.appendChild(mountain.pins.element);
+        mountain.pins.reveal(isAnswer());
+        // the picture already contains one, which stays visible until the first frame
+        compass.hide();
+        container.appendChild(compass.element);
         motion.start(newName);
         lastFrame = -Infinity;
         start();
@@ -1219,6 +1488,7 @@
     module.exports = {
       decodeHeights,
       createMesh,
+      createSurroundings,
       fitCamera,
       findOutline,
       cameraAxes,

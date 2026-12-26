@@ -7,31 +7,36 @@
 use std::ops::Range;
 
 use crate::camera::View;
+use crate::compass;
 use crate::mesh::Mesh;
+use crate::sky::{self, Sky};
+use crate::surroundings::{self, Surroundings};
 use crate::terrain::Patch;
-
-/// Color of the background.
-pub const BACKGROUND: [u8; 3] = [10, 10, 13];
-
-/// Colors of the wall at its lower end, and at the altitude of the highest point.
-pub const WALL: [[u8; 3]; 2] = [[26, 26, 30], [92, 90, 90]];
 
 /// Samples per pixel, horizontally and vertically. The ground is seen at a flat angle,
 /// so there is much more detail to average in the vertical direction.
 const SAMPLES: [usize; 2] = [2, 3];
 
+/// The sky changes slowly. So its color is only calculated for one of this many pixels in a
+/// row, which is four times faster than for all of them.
+const SKY_STEP: usize = 4;
+
 /// Tolerance for samples exactly between two triangles.
 const EPSILON: f32 = 1e-3;
 
-/// What there is at a certain point. For the terrain, this is the position on the texture
-/// from 0 to 1. For the wall, it is [ON_WALL] and the relative height. Stored as a fraction
-/// of 2^16 on the canvas to save memory, as the access to it is what takes most of the time.
-type Surface = [f32; 2];
+/// Everything that is visible.
+pub struct Scene<'a> {
+    pub patch: &'a Patch,
+    pub mesh: &'a Mesh,
+    pub surroundings: &'a Surroundings,
+    pub sky: &'a Sky,
+}
 
-/// Never a position on the texture, because the terrain ends before.
-const ON_WALL: f32 = 1.0;
+/// Position on an image from 0 to 1. Stored as a fraction of 2^16 on the canvas to save
+/// memory, as the access to it is what takes most of the time.
+type ImagePosition = [f32; 2];
 
-/// A point of the mesh in the picture.
+/// A corner of a triangle in the picture.
 #[derive(Clone, Copy)]
 struct Vertex {
     /// Position in samples from the top left corner.
@@ -46,54 +51,62 @@ struct Vertex {
 struct Canvas {
     width: usize,
     height: usize,
-    /// 0 is infinitely far away.
+    /// 0 is infinitely far away. Negative values belong to the surroundings.
     nearness: Vec<f32>,
-    surface: Vec<[u16; 2]>,
+    position: Vec<[u16; 2]>,
 }
 
-/// Returns the RGB values of a picture of the mesh, with the texture of the patch.
-pub fn render(patch: &Patch, mesh: &Mesh, view: &View, width: usize, height: usize) -> Vec<u8> {
+/// Returns the RGB values of a picture.
+pub fn render(scene: &Scene, view: &View, width: usize, height: usize) -> Vec<u8> {
     let samples = width * SAMPLES[0] * height * SAMPLES[1];
     let mut canvas = Canvas {
         width: width * SAMPLES[0],
         height: height * SAMPLES[1],
         nearness: vec![0.0; samples],
-        surface: vec![[0; 2]; samples],
+        position: vec![[0; 2]; samples],
     };
-    let vertices: Vec<Vertex> = mesh
-        .points
-        .iter()
-        .map(|point| {
-            // becomes NaN where there is no data, but there are no triangles either
-            let [x, y, distance] = view.project(*point);
-            Vertex {
-                x: (1.0 + x) / 2.0 * canvas.width as f32,
-                y: (1.0 - y) / 2.0 * canvas.height as f32,
-                nearness: 1.0 / distance,
-            }
-        })
-        .collect();
+    let mesh = scene.mesh;
+    let size = [canvas.width as f32, canvas.height as f32];
+    let vertex = |point: [f32; 3]| {
+        // becomes NaN where there is no data, but there are no triangles either
+        let [x, y, distance] = view.project(point);
+        Vertex {
+            x: (1.0 + x) / 2.0 * size[0],
+            y: (1.0 - y) / 2.0 * size[1],
+            nearness: 1.0 / distance,
+        }
+    };
 
-    for corners in &mesh.terrain {
-        canvas.triangle(corners.map(|index| {
+    let vertices: Vec<Vertex> = mesh.points.iter().copied().map(vertex).collect();
+    // The wall has the colors of the terrain above it, as it only fills small gaps between the
+    // terrain and its surroundings.
+    for corners in mesh.terrain.iter().chain(&mesh.wall) {
+        let corners = corners.map(|index| {
             let [x, y, _] = mesh.points[index as usize];
             let position = [x, -y].map(|value| 0.5 + value / (2.0 * mesh.radius));
             (vertices[index as usize], position)
-        }));
+        });
+        canvas.triangle(corners, false);
     }
-    for corners in &mesh.wall {
-        canvas.triangle(corners.map(|index| {
-            let [_, _, z] = mesh.points[index as usize];
-            let height = (z - mesh.bottom) / (mesh.top - mesh.bottom);
-            (vertices[index as usize], [ON_WALL, height])
-        }));
+    // nothing is visible that is closer than this, and what is behind the camera has no position
+    let closest = 0.2 * mesh.radius;
+    for corners in scene.surroundings.triangles(view) {
+        let corners = corners.map(|(point, position)| (vertex(point), position));
+        if corners
+            .iter()
+            .all(|(vertex, _)| (0.0..1.0 / closest).contains(&vertex.nearness))
+        {
+            canvas.triangle(corners, true);
+        }
     }
-    canvas.resolve(patch)
+    let mut pixels = canvas.resolve(scene, view);
+    compass::draw(&mut pixels, width, view);
+    pixels
 }
 
 impl Canvas {
-    fn triangle(&mut self, corners: [(Vertex, Surface); 3]) {
-        let [(a, a_surface), (b, b_surface), (c, c_surface)] = corners;
+    fn triangle(&mut self, corners: [(Vertex, ImagePosition); 3], is_surroundings: bool) {
+        let [(a, a_position), (b, b_position), (c, c_position)] = corners;
         // Twice the area of the triangle. It is negative if the corners are in counterclockwise
         // order, as y points down. Otherwise, one would see it from behind.
         let (ab, ac) = ((b.x - a.x, b.y - a.y), (c.x - a.x, c.y - a.y));
@@ -112,8 +125,8 @@ impl Canvas {
         let columns = range([a.x, b.x, c.x], self.width);
         let rows = range([a.y, b.y, c.y], self.height);
 
-        // Triangles of the wall are tall, narrow and slightly tilted. Without skipping the
-        // samples next to them, they would take longer than the whole terrain.
+        // Some triangles are large, or tall and narrow. Without skipping the samples next to
+        // them, they would take longer than the whole terrain.
         let is_tall = rows.len() > 16;
         // How much b and c contribute changes by this much per column.
         let scale = 1.0 / area;
@@ -136,52 +149,87 @@ impl Canvas {
                 if is_inside {
                     let mix = |a: f32, b: f32, c: f32| a + weight_b * (b - a) + weight_c * (c - a);
                     let nearness = mix(a.nearness, b.nearness, c.nearness);
-                    // the perspective within a triangle is negligible
-                    let surface = [0, 1].map(|i| mix(a_surface[i], b_surface[i], c_surface[i]));
-                    self.draw(row * self.width + column, nearness, surface);
+                    let index = row * self.width + column;
+                    if nearness > self.nearness[index].abs() {
+                        self.nearness[index] = if is_surroundings { -nearness } else { nearness };
+                        // the perspective within a triangle is negligible
+                        self.position[index] = [0, 1]
+                            .map(|i| mix(a_position[i], b_position[i], c_position[i]))
+                            .map(|value| (value * 65536.0) as u16);
+                    }
                 }
                 weights = [weight_b + step[0], weight_c + step[1]];
             }
         }
     }
 
-    fn draw(&mut self, index: usize, nearness: f32, surface: Surface) {
-        if nearness > self.nearness[index] {
-            self.nearness[index] = nearness;
-            self.surface[index] = surface.map(|value| (value * 65536.0) as u16);
-        }
-    }
-
     /// Looks up the colors and averages the samples of each pixel.
-    fn resolve(&self, patch: &Patch) -> Vec<u8> {
+    fn resolve(&self, scene: &Scene, view: &View) -> Vec<u8> {
         const COUNT: u32 = (SAMPLES[0] * SAMPLES[1]) as u32;
+        let Scene {
+            patch,
+            surroundings,
+            ..
+        } = scene;
+        let texture_size = [patch.texture_size; 2];
         let mut pixels = Vec::with_capacity(self.width * self.height / COUNT as usize * 3);
         for row in (0..self.height).step_by(SAMPLES[1]) {
+            let sky = self.sky(scene.sky, view, row);
             for column in (0..self.width).step_by(SAMPLES[0]) {
                 let mut sum = [COUNT << 15; 3]; // rounds to the nearest value
-                let mut hits = 0;
+                let mut rest = COUNT;
+                let mut blurred = None;
+                let mut blurred_count = 0;
                 for y in 0..SAMPLES[1] {
                     let start = (row + y) * self.width + column;
                     for index in start..start + SAMPLES[0] {
                         if self.nearness[index] > 0.0 {
-                            let color = match self.surface[index] {
-                                [u16::MAX, height] => wall_color(height),
-                                position => texture_color(patch, position),
-                            };
+                            let position = self.position[index];
+                            let color = image_color(&patch.texture, texture_size, position);
                             sum = [0, 1, 2].map(|channel| sum[channel] + color[channel]);
-                            hits += 1;
+                            rest -= 1;
+                        } else if self.nearness[index] < 0.0 {
+                            blurred = Some(index);
+                            blurred_count += 1;
                         }
                     }
                 }
-                let background = BACKGROUND.map(|value| (u32::from(value) << 16) * (COUNT - hits));
-                pixels.extend(
-                    [0, 1, 2].map(|channel| {
-                        ((sum[channel] + background[channel]) / (COUNT << 16)) as u8
-                    }),
-                );
+                if rest > 0 {
+                    const STEP: usize = SAMPLES[0] * SKY_STEP;
+                    let [a, b] = [0, 1].map(|offset| sky[column / STEP + offset]);
+                    let share = (column % STEP) as f32 / STEP as f32;
+                    let sky = [0, 1, 2].map(|i| (a[i] + share * (b[i] - a[i])) * 65536.0);
+                    if let Some(index) = blurred {
+                        // the surroundings are so blurred that one sample is enough
+                        let position = self.position[index];
+                        let color =
+                            image_color(&surroundings.image, surroundings::IMAGE_SIZE, position);
+                        let haze = sky::haze(-1.0 / (self.nearness[index] * scene.mesh.radius));
+                        for i in 0..3 {
+                            let color = color[i] as f32 + haze * (sky[i] - color[i] as f32);
+                            sum[i] += blurred_count * color as u32;
+                        }
+                        rest -= blurred_count;
+                    }
+                    sum = [0, 1, 2].map(|i| sum[i] + rest * sky[i] as u32);
+                }
+                pixels.extend(sum.map(|value| (value / (COUNT << 16)) as u8));
             }
         }
         pixels
+    }
+
+    /// The colors of the sky in a row of pixels from 0 to 255, see [SKY_STEP].
+    fn sky(&self, sky: &Sky, view: &View, row: usize) -> Vec<[f32; 3]> {
+        const STEP: usize = SAMPLES[0] * SKY_STEP;
+        let y = 1.0 - (2 * row + SAMPLES[1]) as f32 / self.height as f32;
+        (0..self.width + STEP)
+            .step_by(STEP)
+            .map(|column| {
+                let x = (2 * column + SAMPLES[0]) as f32 / self.width as f32 - 1.0;
+                sky.color(view.direction(x, y)).map(|value| value * 255.0)
+            })
+            .collect()
     }
 }
 
@@ -207,30 +255,20 @@ fn columns_inside(weights: [f32; 2], step: [f32; 2], count: usize) -> Range<usiz
     ((first - 1.0).ceil().max(0.0) as usize).min(end)..end
 }
 
-/// The color of the wall at a relative height. The result has 16 fractional bits.
-fn wall_color(height: u16) -> [u32; 3] {
-    let height = u32::from(height);
-    [0, 1, 2].map(|channel| {
-        let [bottom, top] = WALL.map(|color| u32::from(color[channel]));
-        bottom * ((1 << 16) - height) + top * height
-    })
-}
-
-/// Interpolates between the four closest pixels of the texture. The result has 16
-/// fractional bits.
-fn texture_color(patch: &Patch, position: [u16; 2]) -> [u32; 3] {
-    let last = patch.texture_size - 1;
-    let [(column, x), (row, y)] = position.map(|value| {
+/// Interpolates between the four closest pixels of an image. The result has 16 fractional
+/// bits.
+fn image_color(image: &[u8], [width, height]: [usize; 2], [x, y]: [u16; 2]) -> [u32; 3] {
+    let [(column, x), (row, y)] = [(x, width), (y, height)].map(|(value, size)| {
         // relative to the center of the pixels, with 16 fractional bits
-        let value = (u32::from(value) * patch.texture_size as u32).saturating_sub(1 << 15);
+        let value = (u32::from(value) * size as u32).saturating_sub(1 << 15);
         ((value >> 16) as usize, value >> 8 & 0xff)
     });
     let pixel = |row: usize, column: usize| {
-        let start = (row * patch.texture_size + column) * 3;
-        let pixel = &patch.texture[start..start + 3];
+        let start = (row * width + column) * 3;
+        let pixel = &image[start..start + 3];
         [pixel[0], pixel[1], pixel[2]].map(u32::from)
     };
-    let (right, below) = ((column + 1).min(last), (row + 1).min(last));
+    let (right, below) = ((column + 1).min(width - 1), (row + 1).min(height - 1));
     let [a, b] = [pixel(row, column), pixel(row, right)];
     let [c, d] = [pixel(below, column), pixel(below, right)];
     [0, 1, 2].map(|channel| {
@@ -243,7 +281,7 @@ fn texture_color(patch: &Patch, position: [u16; 2]) -> [u32; 3] {
 mod test {
     use super::*;
     use crate::camera::Orbit;
-    use std::cmp::Reverse;
+    use crate::sky::Sun;
 
     const WIDTH: usize = 120;
     const HEIGHT: usize = 80;
@@ -251,11 +289,32 @@ mod test {
     const GREEN: [u8; 3] = [0, 200, 0];
 
     fn picture(patch: &Patch, heading: f32) -> Vec<[u8; 3]> {
+        picture_with_size(patch, heading, WIDTH, HEIGHT)
+    }
+
+    /// The surroundings are blue, and the sun is always behind the camera.
+    fn picture_with_size(patch: &Patch, heading: f32, width: usize, height: usize) -> Vec<[u8; 3]> {
         let mesh = Mesh::new(patch);
-        let orbit = Orbit::new(&mesh, WIDTH as f32 / HEIGHT as f32);
-        let pixels = render(patch, &mesh, &orbit.facing(heading), WIDTH, HEIGHT);
-        assert_eq!(pixels.len(), WIDTH * HEIGHT * 3);
+        let mut surroundings = Surroundings::new(patch, &mesh);
+        surroundings.image = [0, 0, 200].repeat(surroundings.image.len() / 3);
+        let scene = Scene {
+            patch,
+            mesh: &mesh,
+            surroundings: &surroundings,
+            sky: &Sky::new(Sun {
+                azimuth: heading as i32 + 180,
+                elevation: 40,
+            }),
+        };
+        let view = Orbit::new(&mesh, width as f32 / height as f32).facing(heading);
+        let pixels = render(&scene, &view, width, height);
+        assert_eq!(pixels.len(), width * height * 3);
         pixels.as_chunks().0.to_vec()
+    }
+
+    /// Whether this is the sky or the surroundings.
+    fn is_outside([red, _, blue]: [u8; 3]) -> bool {
+        blue > red.saturating_add(30)
     }
 
     /// The average column of all pixels with this color.
@@ -299,7 +358,7 @@ mod test {
     }
 
     #[test]
-    fn holes_and_surroundings_show_the_background() {
+    fn there_are_no_gaps() {
         let height = |x: f32, y: f32| {
             if x.hypot(y) < 2000.0 {
                 f32::NAN
@@ -309,13 +368,13 @@ mod test {
         };
         let patch = Patch::synthetic(5000, 100, 1, height, |_, _| RED);
         let pixels = picture(&patch, 45.0);
-        assert_eq!(pixels[0], BACKGROUND);
+        assert!(is_outside(pixels[0]) && is_outside(pixels[WIDTH * HEIGHT - 1]));
         let mesh = Mesh::new(&patch);
         let view = Orbit::new(&mesh, WIDTH as f32 / HEIGHT as f32).facing(45.0);
         let [_, y, _] = view.project([0.0, 0.0, 500.0]);
         let row = ((1.0 - y) / 2.0 * HEIGHT as f32) as usize;
         let row = &pixels[row * WIDTH..][..WIDTH];
-        assert_eq!(row[WIDTH / 2], BACKGROUND);
+        assert!(is_outside(row[WIDTH / 2]));
         assert_eq!(row[WIDTH / 6], RED);
         assert_eq!(row[WIDTH - WIDTH / 6], RED);
         // apart from the hole, there must not be any gaps
@@ -326,23 +385,47 @@ mod test {
     }
 
     #[test]
+    fn there_are_no_gaps_next_to_the_surroundings() {
+        // the border is only as high as the first ring where the ring has a point
+        let waves = surroundings::SECTORS as f32;
+        let height = |x: f32, y: f32| 500.0 + 150.0 * (waves * x.atan2(y)).cos();
+        let patch = Patch::synthetic(5000, 400, 1, height, |_, _| RED);
+        let mesh = Mesh::new(&patch);
+        // large enough to see the gaps
+        let (width, height) = (6 * WIDTH, 6 * HEIGHT);
+        for heading in [0.0, 100.0, 200.0, 300.0f32] {
+            let view = Orbit::new(&mesh, width as f32 / height as f32).facing(heading);
+            let (sin, cos) = heading.to_radians().sin_cos();
+            let [_, y, _] = view.project([mesh.border * sin, mesh.border * cos, 650.0]);
+            let row = ((1.0 - y) / 2.0 * height as f32) as usize + 1;
+            // Below the opposite border, there is only the red terrain and the blue surroundings.
+            // The sky is almost white.
+            let pixels = &picture_with_size(&patch, heading, width, height)[row * width..];
+            let sky = pixels.iter().filter(|[_, green, _]| *green > 120).count();
+            assert_eq!(sky, 0, "at {heading}");
+        }
+    }
+
+    #[test]
     fn terrain_is_not_visible_from_below() {
         // a bowl, so the border is higher than everything inside of it
         let height = |x: f32, y: f32| 500.0 + 0.3 * x.hypot(y);
         let patch = Patch::synthetic(5000, 60, 1, height, |_, _| RED);
-        let is_terrain = |[r, g, _]: [u8; 3]| r > g + 5;
+        let mesh = Mesh::new(&patch);
+        let orbit = Orbit::new(&mesh, WIDTH as f32 / HEIGHT as f32);
+        // where the closest part of the border is
+        let border = mesh.border;
+        let [_, y, _] = orbit
+            .facing(0.0)
+            .project([0.0, -border, height(0.0, border)]);
+        let end = ((1.0 - y) / 2.0 * HEIGHT as f32) as usize;
         for heading in [0.0, 100.0, 200.0, 300.0] {
             let pixels = picture(&patch, heading);
-            let column = pixels.iter().skip(WIDTH / 2).step_by(WIDTH).copied();
-            let column: Vec<_> = column.filter(|pixel| *pixel != BACKGROUND).collect();
-            // At the top is the opposite side of the bowl, seen from the inside.
-            let end = column.iter().take_while(|p| is_terrain(**p)).count();
-            assert!(end > 5, "{column:?}");
-            // Below that is only the wall, which gets darker towards the bottom.
-            let wall = &column[end..];
-            assert!(wall.len() > 20, "{column:?}");
-            assert!(!wall.iter().any(|pixel| is_terrain(*pixel)), "{column:?}");
-            assert!(wall.is_sorted_by_key(|[r, _, _]| Reverse(*r)), "{column:?}");
+            let column = pixels.iter().skip(WIDTH / 2).step_by(WIDTH);
+            let is_terrain: Vec<bool> = column.map(|pixel| !is_outside(*pixel)).collect();
+            // Above it is the opposite side of the bowl, and below only the surroundings.
+            assert!(is_terrain[end - 8..end - 1].iter().all(|x| *x));
+            assert!(!is_terrain[end + 2..].iter().any(|x| *x), "{is_terrain:?}");
         }
     }
 
@@ -372,31 +455,12 @@ mod test {
     }
 
     #[test]
-    fn wall_color_depends_on_the_height() {
-        let color = |height: f32| wall_color((height * 65536.0) as u16).map(|v| (v >> 16) as u8);
-        assert_eq!(color(0.0), WALL[0]);
-        assert_eq!(color(0.5), [59, 58, 60]);
-        assert_eq!(color(1.0), WALL[1].map(|value| value - 1)); // is never reached entirely
-    }
-
-    #[test]
     fn colors_are_interpolated() {
-        let patch = Patch::synthetic(
-            100,
-            10,
-            2,
-            |_, _| 0.0,
-            |x, _| {
-                if x > 0.0 {
-                    [255, 0, 100]
-                } else {
-                    [0, 0, 100]
-                }
-            },
-        );
+        // two pixels next to each other, and the same below them
+        let image = [0, 0, 100, 255, 0, 100].repeat(2);
         let color = |x: f32| {
             let position = [(x * 65536.0) as u16, 1 << 15];
-            texture_color(&patch, position).map(|value| (value >> 16) as u8)
+            image_color(&image, [2, 2], position).map(|value| (value >> 16) as u8)
         };
         assert_eq!(color(0.0), [0, 0, 100]);
         assert_eq!(color(0.25), [0, 0, 100]);

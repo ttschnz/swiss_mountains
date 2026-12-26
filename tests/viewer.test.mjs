@@ -22,10 +22,11 @@ const FILES = {
   "viewer.js": read("../src/viewer/viewer.js"),
   // created by the test `write_scene_for_browser_test` in src/viewer/mod.rs
   "niesen.js": read("data/scene.js"),
+  "niesen.webp": readFileSync(new URL("data/scene.webp", import.meta.url)),
   "eiger.js": read("data/scene.js"),
   "slow.js": read("data/scene.js"),
-  // the first version did not contain any names
-  "old.js": read("data/scene.js").replace('"peaks":', '"unknown":'),
+  // the first version did not contain any names, surroundings or the position of the sun
+  "old.js": read("data/scene.js").replace(/"peaks":.*,"version"/, '"version"'),
   // the last peak is on a red mark on the ground, and is the one to guess here
   "mark.js": read("data/scene.js").replace(/"peaks":\[(.*),({[^{]*})\]/, '"peaks":[$2,$1]'),
 };
@@ -54,7 +55,7 @@ const PAGE = `<!doctype html>
   const answer = (name) => question(name) + '<hr id="answer">' + name;
 
   // observe what the viewer does
-  const state = { frames: 0, contexts: 0, buffers: 0, textures: 0, gestures: 0 };
+  const state = { frames: 0, programs: 0, buffers: 0, textures: 0, gestures: 0 };
   const wrap = (prototype, name, before) => {
     const original = prototype[name];
     prototype[name] = function (...values) {
@@ -68,7 +69,7 @@ const PAGE = `<!doctype html>
     // microtasks run when everything is drawn, but before it is displayed
     queueMicrotask(readColumn);
   });
-  wrap(prototype, "createProgram", () => state.contexts++);
+  wrap(prototype, "createProgram", () => state.programs++);
   wrap(prototype, "createBuffer", () => state.buffers++);
   wrap(prototype, "deleteBuffer", () => state.buffers--);
   wrap(prototype, "createTexture", () => state.textures++);
@@ -115,6 +116,24 @@ const PAGE = `<!doctype html>
   // AnkiDroid and AnkiMobile do not turn the card when tapping on a link
   const isLink = (selector) =>
     document.elementFromPoint(...centerOf(selector)).closest("a[href]") !== null;
+
+  /** Returns the average difference of two pictures, and how much of them is very different. */
+  async function compare(...urls) {
+    const [width, height] = [400, 250];
+    const [a, b] = await Promise.all(urls.map(async (url) => {
+      const image = new Image();
+      image.src = url;
+      await image.decode();
+      const context = new OffscreenCanvas(width, height).getContext("2d");
+      context.drawImage(image, 0, 0, width, height);
+      return context.getImageData(0, 0, width, height).data;
+    }));
+    const differences = a.map((value, index) => Math.abs(value - b[index]));
+    return {
+      average: differences.reduce((sum, value) => sum + value, 0) / differences.length,
+      different: differences.filter((value) => value > 40).length / differences.length,
+    };
+  }
 </script>`;
 
 const names = [process.env.CHROMIUM, "chromium", "chromium-browser", "google-chrome", "chrome"];
@@ -172,6 +191,13 @@ async function open() {
     // the text is almost black, and gray while it is blurred
     return darkest < 80;
   };
+  /** Returns the url of a picture of an element. */
+  run.screenshot = async (selector) => {
+    const element = `document.querySelector("${selector}")`;
+    const clip = { ...(await run(`${element}.getBoundingClientRect().toJSON()`)), scale: 1 };
+    const { data } = await run.send("Page.captureScreenshot", { clip });
+    return `data:image/png;base64,${data}`;
+  };
   const url = `http://127.0.0.1:${server.address().port}/`;
   await run.send("Page.navigate", { url });
   await waitFor(run, "document.readyState === 'complete' && typeof show === 'function'");
@@ -220,9 +246,8 @@ before(async () => {
     const name = request.url.slice(1);
     if (name === "slow.js") await sleep(500);
     const content = name ? FILES[name] : PAGE;
-    response.writeHead(content ? 200 : 404, {
-      "content-type": name ? "text/javascript" : "text/html",
-    });
+    const type = name.endsWith(".webp") ? "image/webp" : name ? "text/javascript" : "text/html";
+    response.writeHead(content ? 200 : 404, { "content-type": type });
     response.end(content);
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -275,16 +300,34 @@ test("the terrain is shown and continues to turn on the answer", options, async 
   await waitFor(run, "isLive()");
   const turned = difference(await run("state.heading"), start);
   assert.ok(turned > 10 && turned < 60, `turned by ${turned}`);
-  assert.equal(await run("state.textures"), 1);
+  assert.equal(await run("state.textures"), 2);
 });
 
-test("there is a wall below the terrain", options, async () => {
+test("the first frame looks like the picture", options, async () => {
   const run = await open();
+  await run("Date.now = () => 0; document.body.style.width = '400px'"); // it does not turn
+  // the picture does not contain any names
+  await run("document.head.append(Object.assign(document.createElement('style'), " +
+    "{ textContent: '.pins { display: none }' })), 0");
   await run("show(question('niesen'))");
   await waitFor(run, "isLive()");
+  const screenshot = await run.screenshot(".mountain");
+  const { average, different } = await run(`compare("niesen.webp", "${screenshot}")`);
+  assert.ok(average < 0.7 && different < 0.001, `${average} on average, ${different} very different`);
+});
+
+test("there is a wall in decks without surroundings", options, async () => {
+  const run = await open();
+  assert.ok(!FILES["old.js"].includes("sun") && !FILES["old.js"].includes("surroundings"));
+  // it must not matter what was visible before
+  await run("show(question('niesen'))");
+  await waitFor(run, "isLive()");
+  await run("show(question('old'))");
+  await waitFor(run, "isLive()");
   const column = await run("getColumn()");
-  const background = String([10, 10, 13]);
-  const colors = column.filter((color) => String(color) !== background);
+  const isSky = ([red, , blue]) => blue > red + 30;
+  assert.ok(isSky(column[0]) && isSky(column.at(-1)));
+  const colors = column.filter((color) => !isSky(color));
   const isTerrain = ([red, green]) => green > red + 10;
   const end = colors.findLastIndex(isTerrain) + 1;
   assert.ok(end > 20, `terrain: ${colors.join(" ")}`);
@@ -293,8 +336,36 @@ test("there is a wall below the terrain", options, async () => {
   assert.ok(wall.length > 5, `wall: ${wall.join(" ")}`);
   assert.ok(wall.every(([red, green, blue]) => Math.abs(red - green) + Math.abs(red - blue) < 15));
   assert.ok(wall[0][0] > wall.at(-1)[0]);
-  assert.equal(String(column[0]), background);
-  assert.equal(String(column.at(-1)), background);
+});
+
+test("the compass turns with the terrain", options, async () => {
+  const run = await open();
+  for (const seconds of [0, 7, 14, 26]) {
+    await run(`Date.now = () => 0; show(question("niesen"))`);
+    await waitFor(run, "isLive()");
+    await run(`Date.now = () => 1000 * ${seconds}; state.heading = null`);
+    await waitFor(run, "state.heading !== null");
+    const { heading, needle, letter } = await run(`(() => {
+      const center = (selector) => {
+        const { x, y, width, height } = document.querySelector(selector).getBoundingClientRect();
+        return [x + width / 2, y + height / 2];
+      };
+      /** Clockwise from the top of the compass, in degrees. */
+      const angle = (selector) => {
+        const [[x, y], [centerX, centerY]] = [center(selector), center(".compass circle")];
+        return (Math.atan2(x - centerX, centerY - y) * 180) / Math.PI;
+      };
+      return {
+        heading: state.heading,
+        needle: angle('.compass g path[fill="#e8402f"]'),
+        letter: angle(".compass svg > path"),
+      };
+    })()`);
+    assert.ok(difference(heading, 270 - 10 * seconds) < 1, `heading: ${heading}`);
+    // the north is on the left side when looking to the east
+    assert.ok(difference(needle, -heading) < 15, `needle: ${needle} at ${heading}`);
+    assert.ok(difference(letter, -heading) < 2, `letter: ${letter} at ${heading}`);
+  }
 });
 
 test("the name is blurred until it is clicked", options, async () => {
@@ -421,8 +492,8 @@ test("quickly changing cards does not leave anything behind", options, async () 
     await sleep(i * 5);
   }
   await waitFor(run, "isLive()");
-  const { contexts, buffers, textures } = await run("state");
-  assert.deepEqual({ contexts, buffers, textures }, { contexts: 1, buffers: 2, textures: 1 });
+  const { programs, buffers, textures } = await run("state");
+  assert.deepEqual({ programs, buffers, textures }, { programs: 3, buffers: 6, textures: 2 });
 });
 
 test("nothing is drawn while there are other cards", options, async () => {
@@ -487,8 +558,12 @@ test("it recovers from losing the graphics context", options, async () => {
     const context = gl.getExtension("WEBGL_lose_context");
     context.loseContext()`);
   await waitFor(run, "!isLive()");
+  // the picture is visible again, which has its own compass
+  const visibility = "getComputedStyle(document.querySelector('.compass')).visibility";
+  assert.equal(await run(visibility), "hidden");
   await run("context.restoreContext()");
   await waitFor(run, "isLive()");
+  assert.equal(await run(visibility), "visible");
 });
 
 test("swiping sideways turns the mountain", options, async () => {

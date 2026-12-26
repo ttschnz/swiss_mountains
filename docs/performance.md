@@ -14,7 +14,7 @@ connection of about 25 Mbit/s, if not mentioned otherwise with the Niesen as exa
 | size of the card                     | 46.8 MB | 0.6 MB        |
 | size of the cache for one mountain   | 3.5 GB  | 16 MB         |
 | memory                               | 2.2 GB  | 85 MB         |
-| program                              | 172 MB  | 16 MB         |
+| program                              | 172 MB  | 18 MB         |
 | clean build                          | 190 s   | 70 s          |
 | dependencies                         | 560     | 213           |
 
@@ -91,8 +91,8 @@ only one that can be extended with the ideas in the [roadmap](ROADMAP.md).
   everywhere. That is why the terrain is a script too, and gets loaded like one.
 - Anki only knows about files if they are used by certain html elements. The terrain is
   mentioned in a `<source>`, which is one of them, but does not have an effect on its own.
-- The heights need about 90 KB, the aerial image 350 KB. The rest is because files in
-  scripts have to be stored as text.
+- The heights need about 90 KB, the aerial image 350 KB, and the surroundings, which were
+  added later, 35 KB. The rest is because files in scripts have to be stored as text.
 - The names of the peaks are html elements on top of the terrain, which need 0.1 ms per frame.
   Finding out from where they are visible takes 10 ms once, and 1 to 3 ms per frame while
   tilting. On a Pixel 6a, tilting still reaches 60 frames per second.
@@ -144,8 +144,8 @@ Measured with AnkiDroid 2.25 on a Pixel 6a (2022), using the power sensors it ha
 component. `--sampling` sets the number of points per side. *Power* is what the card needs in
 addition to the same one with a still picture, which takes 0.3 to 0.4 W together with the
 display. *Outline* is how far the skyline is off on average compared to 2000 points, where the
-picture is 1133 pixels wide. This was before there was a wall below the terrain, which adds
-2 % more triangles.
+picture is 1133 pixels wide. This was before there were a wall, a sky and surroundings. On the
+laptop, they need about 10 % more time of the graphics card.
 
 | points   | triangles | file    | visible | GPU busy        | power  | outline    |
 |---------:|----------:|--------:|--------:|----------------:|-------:|-----------:|
@@ -185,6 +185,10 @@ times as many for three-d):
 | wgpu, without graphics card (in Docker)  | 111 ms |
 | own renderer, all cores                  | 10 ms  |
 
-Drawing a grid does not need much, so this is done in 240 lines of code
+Drawing a grid does not need much, so this is done in 280 lines of code
 ([src/render.rs](../src/render.rs)). As it is only necessary for the fallback, this is fast
 enough. In exchange, there is no need for a graphics card, drivers and a display server.
+
+The sky and the surroundings were added later. With them, a picture takes 1.7 times as long,
+and a whole export about 15 % longer. The animated WebP from above has 4.9 instead of 4.1 MB,
+because the background is not black anymore.

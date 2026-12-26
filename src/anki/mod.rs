@@ -48,7 +48,7 @@ pub fn create_deck(name: &str, cards: &[Card], target: &Path, directory: &Path) 
         // several of them are in the same package.
         (1 << 40 | fingerprint(name) >> 24) as i64,
         name,
-        "Swiss mountains in 3D. Data: © swisstopo",
+        "Swiss mountains in 3D. Data: © swisstopo, and abroad © CNES, Spot Image, swisstopo, NPOC",
     );
     for card in cards {
         deck.add_note(create_note(card, &model)?);

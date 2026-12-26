@@ -18,7 +18,9 @@ use crate::map::{self, MapStore};
 use crate::mesh::Mesh;
 use crate::peaks::Peak;
 use crate::progress::Progress;
-use crate::render::render;
+use crate::render::{render, Scene};
+use crate::sky::Sky;
+use crate::surroundings::Surroundings;
 use crate::terrain::{Area, Patch, Resolution};
 use crate::tiles::{TileRequest, TileStore};
 use crate::{viewer, webp};
@@ -206,12 +208,26 @@ fn export_peak<'a>(
     let start = Instant::now();
     let patch = Patch::load(store, area(peak), settings.resolution)?;
     let loaded = Instant::now();
+    let mesh = Mesh::new(&patch);
+    let scene = Scene {
+        patch: &patch,
+        mesh: &mesh,
+        surroundings: &Surroundings::new(&patch, &mesh),
+        sky: &Sky::new(peak.sun),
+    };
     if let Some(terrain) = terrain {
-        let scene = viewer::scene(&patch, &labelled_peaks(peak), TEXTURE_QUALITY)?;
-        write_atomically(&terrain, scene.as_bytes())?;
-        write_atomically(&picture, &draw_picture(&patch, settings)?)?;
+        let peaks = labelled_peaks(peak);
+        let script = viewer::scene(
+            &patch,
+            scene.surroundings,
+            peak.sun,
+            &peaks,
+            TEXTURE_QUALITY,
+        )?;
+        write_atomically(&terrain, script.as_bytes())?;
+        write_atomically(&picture, &draw_picture(&scene, settings)?)?;
     } else {
-        let animation = pool.install(|| draw_animation(&patch, settings))?;
+        let animation = pool.install(|| draw_animation(&scene, settings))?;
         write_atomically(&picture, &animation)?;
     }
     debug!(
@@ -236,24 +252,22 @@ fn add_map(card: &mut Card, maps: &MapStore, settings: &Settings, directory: &Pa
     Ok(())
 }
 
-fn draw_picture(patch: &Patch, settings: &Settings) -> Result<Vec<u8>> {
+fn draw_picture(scene: &Scene, settings: &Settings) -> Result<Vec<u8>> {
     let (width, height) = (settings.width, settings.height);
-    let mesh = Mesh::new(patch);
-    let view = Orbit::new(&mesh, width as f32 / height as f32).facing(START_HEADING);
-    let picture = render(patch, &mesh, &view, width, height);
+    let view = Orbit::new(scene.mesh, width as f32 / height as f32).facing(START_HEADING);
+    let picture = render(scene, &view, width, height);
     webp::encode(&picture, width, height, PICTURE_QUALITY)
 }
 
-fn draw_animation(patch: &Patch, settings: &Settings) -> Result<Vec<u8>> {
+fn draw_animation(scene: &Scene, settings: &Settings) -> Result<Vec<u8>> {
     let (width, height) = (settings.width, settings.height);
-    let mesh = Mesh::new(patch);
-    let orbit = Orbit::new(&mesh, width as f32 / height as f32);
+    let orbit = Orbit::new(scene.mesh, width as f32 / height as f32);
     let frames = (0..settings.frames)
         .into_par_iter()
         .map(|frame| {
             let turned = frame as f32 / settings.frames as f32;
             let view = orbit.facing(START_HEADING - 360.0 * turned);
-            let picture = render(patch, &mesh, &view, width, height);
+            let picture = render(scene, &view, width, height);
             webp::encode(&picture, width, height, ANIMATION_QUALITY)
         })
         .collect::<Result<Vec<_>>>()?;
@@ -265,7 +279,6 @@ fn draw_animation(patch: &Patch, settings: &Settings) -> Result<Vec<u8>> {
 mod test {
     use super::*;
     use crate::peaks;
-    use crate::render::{BACKGROUND, WALL};
     use crate::tiles::{synthetic, Tile};
     use std::collections::BTreeSet;
     use std::fs;
@@ -431,12 +444,8 @@ mod test {
 
     #[test]
     fn viewer_starts_with_the_same_picture() {
-        for constant in [
-            format!("const START_HEADING = {START_HEADING};"),
-            format!("const BACKGROUND = {BACKGROUND:?};"),
-            format!("const WALL = {WALL:?};"),
-        ] {
-            assert!(viewer::SCRIPT.contains(&constant), "{constant}");
-        }
+        // tests/viewer.test.mjs compares everything else
+        let constant = format!("const START_HEADING = {START_HEADING};");
+        assert!(viewer::SCRIPT.contains(&constant));
     }
 }

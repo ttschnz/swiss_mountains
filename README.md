@@ -25,7 +25,8 @@ another side:
 - **down** to look at it from higher up, e.g. if there is another mountain in front of it
 - **up** to look at it from lower down, where it stands out against the sky
 
-The answer continues with the same view.
+The answer continues with the same view. The compass in the corner shows where north is. The sun
+is in the direction it had when the aerial images were taken, but lower.
 
 Gestures of the app take effect as well. AnkiDroid does not have any unless you enable them,
 but in AnkiMobile, swiping sideways opens the tools or the list of decks. This can be turned
@@ -64,8 +65,8 @@ deleted at any time.
 
 | `--format` | per mountain | |
 |---|---|---|
-| `viewer` (default) | 0.8 MB | The card contains the terrain, which is drawn while looking at it. Where that is not possible, there is a picture. |
-| `webp` | 4 MB | An animated image. Works without scripts and WebGL. |
+| `viewer` (default) | 0.9 MB | The card contains the terrain, which is drawn while looking at it. Where that is not possible, there is a picture. |
+| `webp` | 5 MB | An animated image. Works without scripts and WebGL. |
 
 `viewer` was tested with Anki 26.09 on Linux, and with AnkiDroid 2.25 on a Pixel 6a.
 AnkiMobile has not been tested, but it allows scripts as well, so it should work there too.
@@ -96,10 +97,10 @@ node --test tests/viewer.test.mjs   # tests the cards in a browser, needs Chromi
 Files in `renders` are used again as long as the options and the version in `Cargo.toml` are
 the same. Delete them after changing how they are created.
 
-The peaks, their regions and the available tiles are condensed to small tables in `data/`.
-To update them, replace the files in `data/raw` with newer versions as described in
-[examples/update_data.rs](examples/update_data.rs). They are not downloaded when cloning
-the repository. To get them, run
+The peaks, their regions, the available tiles and the surroundings are condensed to small
+files in `data/`. To update them, replace the files in `data/raw` with newer versions as
+described in [examples/update_data.rs](examples/update_data.rs). They are not downloaded when
+cloning the repository. To get them, run
 ```bash
 git lfs pull --include "data/raw/*" --exclude ""
 ```
@@ -118,6 +119,7 @@ git lfs pull --include "data/raw/*" --exclude ""
 
 ## Data
 © [swisstopo](https://www.swisstopo.admin.ch). The decks contain data of swissALTI3D,
-SWISSIMAGE, swissNAMES3D, swissBOUNDARIES3D and the national map 1:500'000, which can be
-[used freely](https://www.swisstopo.admin.ch/en/terms-of-use-free-geodata-and-geoservices)
-as long as the source is mentioned.
+swissALTIRegio, SWISSIMAGE, swissNAMES3D, swissBOUNDARIES3D and the national map 1:500'000,
+which can be [used freely](https://www.swisstopo.admin.ch/en/terms-of-use-free-geodata-and-geoservices)
+as long as the source is mentioned. The images of the neighbouring countries are
+© CNES, Spot Image, swisstopo, NPOC.

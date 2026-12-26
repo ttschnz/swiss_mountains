@@ -6,10 +6,8 @@ use fast_image_resize::pixels::{U8x3, F32};
 use fast_image_resize::{FilterType, PixelTrait, ResizeAlg, ResizeOptions, Resizer};
 use rayon::prelude::*;
 
+use crate::surroundings;
 use crate::tiles::{Dataset, Detail, Tile, TileRequest, TileStore};
-
-/// Color of terrain for which there is no aerial image.
-const NO_IMAGE: [u8; 3] = [110, 112, 108];
 
 /// A circle on the map. All values are in metres, the center is in LV95 coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,7 +39,7 @@ pub struct Patch {
     /// Number of heights per side.
     pub grid: usize,
     /// Altitudes row by row from north to south, each from west to east. NaN outside
-    /// of the circle and where there is no data.
+    /// of the circle.
     pub heights: Vec<f32>,
     /// Number of image pixels per side.
     pub texture_size: usize,
@@ -94,23 +92,28 @@ impl Area {
 }
 
 impl Patch {
-    /// Loads and resamples the terrain. Fails if there are no heights at all.
+    /// Loads and resamples the terrain. Where there is no data, e.g. behind the national
+    /// border, it is replaced by the coarse surroundings. Fails if there are no heights at all.
     pub fn load(store: &TileStore, area: Area, resolution: Resolution) -> Result<Self> {
         let Resolution { grid, texture } = resolution;
         ensure!(
             area.radius > 0 && grid > 1 && texture > 0,
             "nothing to load"
         );
+        ensure!(
+            area.tiles(grid)
+                .into_iter()
+                .any(|tile| Dataset::SwissAlti3d.covers(tile)),
+            "there is no height data for {area:?}"
+        );
 
-        // The average of all pixels around a sample. If any of them is NaN, the result
-        // is so too.
         let heights = sample(
             area,
             grid,
             FilterType::Box,
-            F32::new(f32::NAN),
             |tile, detail| store.heights(tile, detail),
-            |[height]: [f32; 1]| F32::new(height),
+            |[height]: [f32; 1]| height.is_finite().then(|| F32::new(height)),
+            |e, n| F32::new(surroundings::height(e, n)),
         )?;
         let heights: Vec<f32> = heights
             .into_iter()
@@ -123,18 +126,14 @@ impl Patch {
                 }
             })
             .collect();
-        ensure!(
-            heights.iter().any(|height| height.is_finite()),
-            "there is no height data for {area:?}"
-        );
 
         let pixels = sample(
             area,
             texture,
             FilterType::Lanczos3,
-            U8x3::new(NO_IMAGE),
             |tile, detail| store.image(tile, detail),
-            |color: [u8; 3]| U8x3::new(color),
+            |color: [u8; 3]| Some(U8x3::new(color)),
+            |e, n| U8x3::new(surroundings::color(e, n).map(|value| value.round() as u8)),
         )?;
         let mut pixels: Vec<[u8; 3]> = pixels.into_iter().map(|pixel| pixel.0).collect();
         fill_corners(&mut pixels, texture);
@@ -153,6 +152,24 @@ impl Patch {
         let radius = self.area.radius as f32;
         let coordinate = |index: usize| (2 * index + 1) as f32 / self.grid as f32 * radius - radius;
         (coordinate(column), -coordinate(row))
+    }
+
+    /// The altitude at a position relative to the center, or at the closest one with data.
+    pub fn height_at(&self, x: f32, y: f32) -> f32 {
+        let radius = self.area.radius as f32;
+        let last = self.grid as f32 - 1.0;
+        // slightly further inside, as there is no data outside of the circle
+        [1.0, 0.99, 0.98, 0.95, 0.9]
+            .into_iter()
+            .map(|scale| {
+                let index = |value: f32| {
+                    let index = (scale * value / radius + 1.0) / 2.0 * self.grid as f32 - 0.5;
+                    index.round().clamp(0.0, last) as usize
+                };
+                self.heights[index(-y) * self.grid + index(x)]
+            })
+            .find(|height| height.is_finite())
+            .unwrap_or(0.0)
     }
 }
 
@@ -202,14 +219,15 @@ impl Patch {
 
 /// Loads all tiles of an area and samples them on a regular grid.
 ///
-/// `background` is used where there are no tiles.
+/// Where there is no tile, or `to_pixel` returns nothing, `replacement` gets called with the
+/// LV95 coordinates.
 fn sample<P, T, const N: usize>(
     area: Area,
     samples: usize,
     filter: FilterType,
-    background: P,
     load: impl Fn(Tile, Detail) -> Result<Option<Vec<T>>> + Sync,
-    to_pixel: impl Fn([T; N]) -> P + Sync,
+    to_pixel: impl Fn([T; N]) -> Option<P> + Sync,
+    replacement: impl Fn(f64, f64) -> P + Sync,
 ) -> Result<Vec<P>>
 where
     P: PixelTrait,
@@ -230,28 +248,28 @@ where
     let tile_width = detail.tile_width();
     let width = (east - west + 1) as usize * tile_width;
     let height = (north - south + 1) as usize * tile_width;
-    let mut mosaic = vec![background; width * height];
+    let pixel_size = f64::from(detail.pixel_size());
+    let mut mosaic = vec![P::default(); width * height];
     let loaded = tiles
         .par_iter()
         .map(|tile| Ok((*tile, load(*tile, detail)?)))
         .collect::<Result<Vec<_>>>()?;
     for (tile, data) in loaded {
-        let Some(data) = data else { continue };
         let left = (tile.e - west) as usize * tile_width;
         let top = (north - tile.n) as usize * tile_width;
-        for (row, line) in data.chunks_exact(tile_width * N).enumerate() {
-            let start = (top + row) * width + left;
-            for (target, value) in mosaic[start..start + tile_width]
-                .iter_mut()
-                .zip(line.as_chunks().0)
-            {
-                *target = to_pixel(*value);
-            }
+        let values = data.as_deref().map(|data| data.as_chunks().0);
+        for index in 0..tile_width * tile_width {
+            let (row, column) = (index / tile_width, index % tile_width);
+            let pixel = values.and_then(|values| to_pixel(values[index]));
+            mosaic[(top + row) * width + left + column] = pixel.unwrap_or_else(|| {
+                let corner = [tile.e, tile.n + 1].map(|value| f64::from(value * Tile::SIZE));
+                let [x, y] = [column, row].map(|index| (index as f64 + 0.5) * pixel_size);
+                replacement(corner[0] + x, corner[1] - y)
+            });
         }
     }
 
     // Pixels per metre is constant, so the area is an axis aligned square in the image.
-    let pixel_size = f64::from(detail.pixel_size());
     let left = f64::from(area.easting - area.radius - west * Tile::SIZE) / pixel_size;
     let top = f64::from((north + 1) * Tile::SIZE - area.northing - area.radius) / pixel_size;
     let side = 2.0 * f64::from(area.radius) / pixel_size;
@@ -259,7 +277,7 @@ where
     let mut target = TypedImage::from_pixels(
         samples as u32,
         samples as u32,
-        vec![background; samples * samples],
+        vec![P::default(); samples * samples],
     )?;
     let options = ResizeOptions::new()
         .crop(left, top, side, side)
@@ -377,7 +395,7 @@ mod test {
     }
 
     #[test]
-    fn terrain_ends_where_there_is_no_data() {
+    fn missing_data_is_replaced() {
         let Tile { e, n } = border_tile();
         let area = Area {
             easting: e * 1000 + 500,
@@ -387,12 +405,30 @@ mod test {
         let covered = area.tiles(RESOLUTION.grid).into_iter();
         let covered = covered.filter(|tile| Dataset::SwissAlti3d.covers(*tile));
         let directory = tempfile::tempdir().unwrap();
-        let store = synthetic::store(directory.path(), covered, |_, _| 700.0, |_, _| [9; 3]);
+        let store = synthetic::store(directory.path(), covered, |_, _| 5000.0, |_, _| [250; 3]);
         let patch = Patch::load(&store, area, RESOLUTION).unwrap();
+        let (easting, northing) = (f64::from(area.easting), f64::from(area.northing));
         for row in 0..patch.grid {
             let height = patch.heights[row * patch.grid + patch.grid / 2];
-            let (_, y) = patch.position(row, patch.grid / 2);
-            assert_eq!(height.is_nan(), y < -300.0, "at {y}");
+            let (x, y) = patch.position(row, patch.grid / 2);
+            let expected = match y < -300.0 {
+                true => surroundings::height(easting + f64::from(x), northing + f64::from(y)),
+                false => 5000.0,
+            };
+            assert!((height - expected).abs() < 5.0, "{height} at {y}");
+        }
+        let color = |row: usize| patch.texture[3 * (row * patch.texture_size + 50)];
+        assert_eq!(color(60), 250);
+        let expected = surroundings::color(easting, northing - 560.0)[0];
+        assert!((f32::from(color(90)) - expected).abs() < 5.0);
+    }
+
+    #[test]
+    fn height_at_the_border() {
+        let patch = Patch::synthetic(1000, 50, 1, |x, y| 500.0 + 0.1 * x + 0.2 * y, |_, _| [0; 3]);
+        for (x, y) in [(0.0, 0.0), (100.0, -500.0), (-999.0, 0.0), (707.0, 707.0)] {
+            let expected = 500.0 + 0.1 * x + 0.2 * y;
+            assert!((patch.height_at(x, y) - expected).abs() < 15.0);
         }
     }
 

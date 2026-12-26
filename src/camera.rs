@@ -11,8 +11,11 @@ const DISTANCE: f32 = 1.8;
 const ELEVATION: f32 = 10.0;
 /// Part of the picture that is filled by the terrain at its widest point.
 const FILL: f32 = 0.96;
-/// Part of the remaining space that is above the terrain, where the names of the peaks are.
+/// Part of the remaining space that is above the terrain, where the names of the peaks and the
+/// sky are.
 const SPACE_ABOVE: f32 = 0.8;
+/// The surroundings are at least this far below the camera, as a multiple of its distance.
+const BELOW_CAMERA: f32 = 0.07;
 
 /// A camera that turns around the center of the terrain and always looks at it.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -106,6 +109,35 @@ impl View {
             depth,
         ]
     }
+
+    /// The direction from the camera to a point in the picture.
+    pub fn direction(&self, x: f32, y: f32) -> [f32; 3] {
+        let (half_width, half_height) = self.orbit.extent;
+        let (x, y) = (x * half_width, y * half_height + self.orbit.shift);
+        [0, 1, 2].map(|i| self.forward[i] + x * self.right[i] + y * self.up[i])
+    }
+
+    /// The altitude at which a point of the surroundings is displayed. Mountains between the
+    /// camera and the terrain are lowered, so they do not hide it. `border` is the altitude of
+    /// the terrain in the same direction, and `radius` where it ends.
+    pub fn visible_altitude(&self, [x, y, z]: [f32; 3], border: f32, radius: f32) -> f32 {
+        let distance = self.orbit.distance;
+        let [camera_x, camera_y, height] = self.forward.map(|value| -distance * value);
+        let (away, camera_away) = (x.hypot(y), camera_x.hypot(camera_y));
+        // 1 in the direction of the camera, and 0 to its left and right
+        let front = (x * camera_x + y * camera_y) / (away * camera_away);
+        let share = ((front - 0.2) / 0.4).clamp(0.0, 1.0);
+        // from the border to slightly below the camera
+        let progress = ((away - radius) / (camera_away - radius)).clamp(0.0, 1.0);
+        let camera = self.orbit.target + height - BELOW_CAMERA * distance;
+        let limit = border + progress * (camera - border);
+        z + share * (z.min(limit) - z)
+    }
+
+    /// The direction of the north on a map, whose top is where the camera looks to.
+    pub fn north(&self) -> [f32; 2] {
+        [self.right[1], self.right[0]]
+    }
 }
 
 #[cfg(test)]
@@ -174,6 +206,53 @@ mod test {
                 (above - expected).abs() < 0.005,
                 "{aspect}: {above} {below}"
             );
+        }
+    }
+
+    #[test]
+    fn direction_leads_to_the_same_point() {
+        let view = Orbit::new(&mesh(), 1.5).facing(200.0);
+        // the camera is in the opposite direction, above the center
+        let camera = [0, 1, 2].map(|i| -view.orbit.distance * view.forward[i]);
+        for [x, y] in [[0.0, 0.0], [-0.8, 0.3], [0.5, -0.9]] {
+            let direction = view.direction(x, y);
+            let mut point = [0, 1, 2].map(|i| camera[i] + 3000.0 * direction[i]);
+            point[2] += view.orbit.target;
+            let [actual_x, actual_y, depth] = view.project(point);
+            assert!((actual_x - x).abs() < 1e-3 && (actual_y - y).abs() < 1e-3);
+            assert!((depth - 3000.0).abs() < 1.0);
+        }
+    }
+
+    #[test]
+    fn surroundings_are_only_lowered_in_front_of_the_terrain() {
+        let mesh = mesh();
+        let view = Orbit::new(&mesh, 1.5).facing(0.0);
+        let altitude = |x: f32, y: f32| view.visible_altitude([x, y, 5000.0], 500.0, 5000.0);
+        // the camera is in the south
+        assert!((altitude(0.0, -5001.0) - 500.0).abs() < 5.0);
+        assert!(altitude(0.0, -7000.0) < altitude(0.0, -8000.0));
+        assert!(altitude(0.0, -8800.0) < view.orbit.target + 9000.0 * 0.174);
+        assert_eq!(altitude(0.0, 6000.0), 5000.0);
+        assert_eq!(altitude(6000.0, 0.0), 5000.0);
+        // nothing changes where it does not hide anything
+        assert_eq!(
+            view.visible_altitude([0.0, -7000.0, 400.0], 500.0, 5000.0),
+            400.0
+        );
+    }
+
+    #[test]
+    fn north_is_relative_to_the_view() {
+        let orbit = Orbit::new(&mesh(), 1.5);
+        for (heading, expected) in [
+            (0.0, [0.0, 1.0]),
+            (90.0, [-1.0, 0.0]),
+            (180.0, [0.0, -1.0]),
+            (270.0, [1.0, 0.0]),
+        ] {
+            let [x, y] = orbit.facing(heading).north();
+            assert!((x - expected[0]).abs() < 1e-6 && (y - expected[1]).abs() < 1e-6);
         }
     }
 }

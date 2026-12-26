@@ -14,6 +14,8 @@ use base64::prelude::{Engine, BASE64_STANDARD};
 use serde_json::json;
 
 use crate::peaks::Peak;
+use crate::sky::Sun;
+use crate::surroundings::{self, Surroundings};
 use crate::terrain::Patch;
 
 /// The program that displays the terrain.
@@ -26,16 +28,27 @@ const FORMAT_VERSION: u32 = 1;
 /// Heights are rounded to a multiple of this, in metres.
 const HEIGHT_STEP: f32 = 1.0;
 
+/// Quality of the image of the surroundings from 0 to 100. The image is small and gets magnified,
+/// so wrong colors would be visible as large spots.
+const SURROUNDINGS_QUALITY: f32 = 80.0;
+
 /// Returns a script with everything that is necessary to display the terrain.
 ///
 /// `center` contains the LV95 coordinates of the origin, and everything else is relative
 /// to it. The terrain is a list of square patches with their own resolution, so that it
-/// is possible to add a coarser version of the wider surroundings.
+/// is possible to add other areas. `sun` is its compass direction and the angle above the
+/// horizon in degrees. The [surroundings] are optional, as older decks do not have them.
 ///
 /// The first one of the `peaks` is the mountain that has to be guessed. The names of the
 /// others are only revealed together with it, as far as there is enough space. So they have
 /// to be ordered by importance.
-pub fn scene(patch: &Patch, peaks: &[&Peak], texture_quality: f32) -> Result<String> {
+pub fn scene(
+    patch: &Patch,
+    surroundings: &Surroundings,
+    sun: Sun,
+    peaks: &[&Peak],
+    texture_quality: f32,
+) -> Result<String> {
     let base = patch
         .heights
         .iter()
@@ -63,18 +76,31 @@ pub fn scene(patch: &Patch, peaks: &[&Peak], texture_quality: f32) -> Result<Str
         let (x, y) = (peak.easting - area.easting, peak.northing - area.northing);
         json!({ "name": peak.name, "position": [x, y, peak.altitude] })
     });
+    let [width, height] = surroundings::IMAGE_SIZE;
+    let image = crate::webp::encode(&surroundings.image, width, height, SURROUNDINGS_QUALITY)?;
     let scene = json!({
         "version": FORMAT_VERSION,
         "center": [area.easting, area.northing],
         "peaks": peaks.collect::<Vec<_>>(),
+        "sun": [sun.azimuth, sun.elevation],
         "patches": [{
             "radius": patch.area.radius,
             "grid": patch.grid,
             "base": base - HEIGHT_STEP,
             "step": HEIGHT_STEP,
             "heights": BASE64_STANDARD.encode(heights::encode(&quantized, patch.grid)),
-            "texture": format!("data:image/webp;base64,{}", BASE64_STANDARD.encode(texture)),
+            "texture": data_url(&texture),
         }],
+        "surroundings": {
+            "radius": surroundings.radius,
+            "rings": surroundings::RINGS,
+            "sectors": surroundings::SECTORS,
+            "base": surroundings.base,
+            "step": surroundings.step,
+            "heights": BASE64_STANDARD.encode(&surroundings.heights),
+            "image": data_url(&image),
+            "overlap": surroundings::OVERLAP,
+        },
     });
     Ok(to_script(&scene.to_string()))
 }
@@ -97,15 +123,26 @@ fn to_script(json: &str) -> String {
     script
 }
 
+fn data_url(image: &[u8]) -> String {
+    format!("data:image/webp;base64,{}", BASE64_STANDARD.encode(image))
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
     use crate::camera::Orbit;
     use crate::mesh::Mesh;
     use crate::peaks;
+    use crate::render::{render, Scene};
+    use crate::sky::Sky;
     use serde_json::Value;
     use std::io::Write;
     use std::process::{Command, Stdio};
+
+    const SUN: Sun = Sun {
+        azimuth: 240,
+        elevation: 45,
+    };
 
     fn patch(grid: usize) -> Patch {
         let height = |x: f32, y: f32| {
@@ -133,7 +170,12 @@ mod test {
 
     /// Most tests do not need any peaks.
     fn scene(patch: &Patch, texture_quality: f32) -> Result<String> {
-        super::scene(patch, &[], texture_quality)
+        scene_with_peaks(patch, &[], texture_quality)
+    }
+
+    fn scene_with_peaks(patch: &Patch, peaks: &[&Peak], texture_quality: f32) -> Result<String> {
+        let surroundings = Surroundings::new(patch, &Mesh::new(patch));
+        super::scene(patch, &surroundings, SUN, peaks, texture_quality)
     }
 
     /// The Niesen and all peaks within 4 km.
@@ -207,6 +249,31 @@ mod test {
                 assert!((point[1] - expected[1]).abs() < 0.01);
                 assert_eq!(point[2].is_nan(), expected[2].is_nan());
                 assert!(point[2].is_nan() || (point[2] - expected[2]).abs() <= 0.501);
+            }
+        }
+    }
+
+    #[test]
+    fn viewer_creates_the_same_surroundings() {
+        let patch = patch(50);
+        let surroundings = Surroundings::new(&patch, &Mesh::new(&patch));
+        let script = "
+            const mesh = viewer.createSurroundings(scene.surroundings);
+            return [...mesh.triangles].map((index) => [
+                ...mesh.points.subarray(4 * index, 4 * index + 3),
+                ...mesh.coordinates.subarray(2 * index, 2 * index + 2),
+            ]);";
+        let Some(corners) = run(&scene(&patch, 50.0).unwrap(), script) else {
+            return;
+        };
+        let corners: Vec<Vec<f32>> = corners.as_array().unwrap().iter().map(numbers).collect();
+        // Mountains in front of the terrain are lowered while drawing. There are none here.
+        let view = Orbit::new(&Mesh::new(&patch), 1.6).facing(0.0);
+        let expected: Vec<_> = surroundings.triangles(&view).flatten().collect();
+        assert_eq!(corners.len(), expected.len());
+        for (actual, (point, position)) in corners.iter().zip(expected) {
+            for (actual, expected) in actual.iter().zip(point.into_iter().chain(position)) {
+                assert!((actual - expected).abs() < 0.02, "{actual} != {expected}");
             }
         }
     }
@@ -362,6 +429,7 @@ mod test {
     fn scene_contains_the_location() {
         let scene = parse(&scene(&patch(10), 50.0).unwrap());
         assert_eq!(scene["center"], json!([2_600_000, 1_200_000]));
+        assert_eq!(scene["sun"], json!([240, 45]));
         assert_eq!(scene["patches"][0]["radius"], 4000);
         let texture = scene["patches"][0]["texture"].as_str().unwrap();
         assert!(texture.starts_with("data:image/webp;base64,UklGR")); // RIFF
@@ -373,7 +441,7 @@ mod test {
         let mut patch = patch(10);
         patch.area.easting = peaks[0].easting;
         patch.area.northing = peaks[0].northing - 100;
-        let script = super::scene(&patch, &peaks, 50.0).unwrap();
+        let script = scene_with_peaks(&patch, &peaks, 50.0).unwrap();
         assert!(script.is_ascii());
         let labels = &parse(&script)["peaks"];
         let expected = json!({ "name": "Niesen", "position": [0, 100, 2362] });
@@ -388,7 +456,7 @@ mod test {
     }
 
     #[test]
-    #[ignore = "creates a file for tests/viewer.test.mjs"]
+    #[ignore = "creates files for tests/viewer.test.mjs"]
     fn write_scene_for_browser_test() {
         let peaks = peaks();
         let mut patch = patch(40);
@@ -410,11 +478,30 @@ mod test {
                 patch.texture[3 * index..][..3].copy_from_slice(&[255, 0, 0]);
             }
         }
-        let mut scene = parse(&super::scene(&patch, &peaks, 90.0).unwrap());
+        let mut scene = parse(&scene_with_peaks(&patch, &peaks, 90.0).unwrap());
         let mark = json!({ "name": "Mark", "position": [x, y, patch.heights[row * 40 + column]] });
         scene["peaks"].as_array_mut().unwrap().push(mark);
-        let path = format!("{}/tests/data/scene.js", env!("CARGO_MANIFEST_DIR"));
-        std::fs::write(path, to_script(&scene.to_string())).unwrap();
+        let path = |name| format!("{}/tests/data/{name}", env!("CARGO_MANIFEST_DIR"));
+        std::fs::write(path("scene.js"), to_script(&scene.to_string())).unwrap();
+        // how it should look in the viewer, which gets compressed images
+        let compress = |image: &[u8], width: usize, height: usize, quality: f32| {
+            let file = crate::webp::encode(image, width, height, quality).unwrap();
+            webp::Decoder::new(&file).decode().unwrap().to_vec()
+        };
+        let mesh = Mesh::new(&patch);
+        let mut surroundings = Surroundings::new(&patch, &mesh);
+        let [width, height] = surroundings::IMAGE_SIZE;
+        surroundings.image = compress(&surroundings.image, width, height, SURROUNDINGS_QUALITY);
+        patch.texture = compress(&patch.texture, 64, 64, 90.0);
+        let scene = Scene {
+            patch: &patch,
+            mesh: &mesh,
+            surroundings: &surroundings,
+            sky: &Sky::new(SUN),
+        };
+        let picture = render(&scene, &Orbit::new(&mesh, 1.6).facing(270.0), 400, 250);
+        let picture = webp::Encoder::from_rgb(&picture, 400, 250).encode_lossless();
+        std::fs::write(path("scene.webp"), &*picture).unwrap();
     }
 
     #[test]

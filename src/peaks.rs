@@ -1,13 +1,15 @@
 //! The catalogue of Swiss peaks and the regions they are in.
 //!
-//! The table is generated from swissNAMES3D and swissBOUNDARIES3D by
-//! `examples/update_data.rs`.
+//! The table is generated from swissNAMES3D, swissBOUNDARIES3D and the flights for
+//! SWISSIMAGE by `examples/update_data.rs`.
 
 use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::LazyLock;
 
 use clap::ValueEnum;
+
+use crate::sky::Sun;
 
 const TABLE: &str = include_str!("../data/peaks.csv");
 
@@ -49,6 +51,8 @@ pub struct Peak {
     pub other_names: Vec<&'static str>,
     /// Names of the regions per [RegionType], separated by '|'.
     regions: [&'static str; 4],
+    /// Where the sun was when the aerial image was taken.
+    pub sun: Sun,
 }
 
 impl Peak {
@@ -68,6 +72,10 @@ impl Peak {
                 fields.next()?,
                 fields.next()?,
             ],
+            sun: Sun {
+                azimuth: fields.next()?.parse().ok()?,
+                elevation: fields.next()?.parse().ok()?,
+            },
         })
     }
 
@@ -204,6 +212,27 @@ mod test {
             assert!((2_480_000..2_840_000).contains(&peak.easting), "{peak:?}");
             assert!((1_070_000..1_300_000).contains(&peak.northing), "{peak:?}");
             assert!((200..4700).contains(&peak.altitude), "{peak:?}");
+            // images are only taken when the sun is high
+            assert!((90..270).contains(&peak.sun.azimuth), "{peak:?}");
+            assert!((30..70).contains(&peak.sun.elevation), "{peak:?}");
+        }
+    }
+
+    #[test]
+    fn sun_fits_to_the_shadows() {
+        // measured on the aerial images
+        for (name, altitude, azimuth) in [
+            ("Eiger", 3967, 182),
+            ("Matterhorn", 4478, 164),
+            ("Piz Bernina", 4048, 229),
+            ("Säntis", 2502, 165),
+            ("Titlis", 3238, 194),
+            // there were several flights with almost the same route
+            ("Piz Medel", 3209, 148),
+            ("Artg Diesrut", 2468, 140),
+        ] {
+            let sun = find(name, altitude).sun;
+            assert!((sun.azimuth - azimuth).abs() < 10, "{name}: {sun:?}");
         }
     }
 

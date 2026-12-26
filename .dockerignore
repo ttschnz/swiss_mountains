@@ -4,4 +4,5 @@
 !Cargo.lock
 !data/*.csv
 !data/*.txt
+!data/*.webp
 !src
