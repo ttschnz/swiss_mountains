@@ -1,9 +1,11 @@
 //! Creation of decks for [Anki](https://apps.ankiweb.net).
 
+mod package;
+
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use genanki_rs::{Deck, Field, Model, Note, Package, Template};
+use genanki_rs::{Deck, Field, Model, Note, Template};
 
 use crate::files::{create_atomically, fingerprint, write_atomically};
 use crate::peaks::{Peak, RegionType};
@@ -48,17 +50,13 @@ pub fn create_deck(name: &str, cards: &[Card], target: &Path, directory: &Path) 
         deck.add_note(create_note(card, &model)?);
     }
 
-    let media = cards
+    let media: Vec<&Path> = cards
         .iter()
         .flat_map(|card| &card.media)
         .chain([&viewer])
-        .map(|path| {
-            path.to_str()
-                .with_context(|| format!("invalid name {path:?}"))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let mut package = Package::new(vec![deck], media)?;
-    create_atomically(target, |file| Ok(package.write(file)?))
+        .map(PathBuf::as_path)
+        .collect();
+    create_atomically(target, |file| package::write(deck, &media, file))
 }
 
 fn create_model(viewer: &str) -> Model {

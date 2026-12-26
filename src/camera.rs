@@ -52,7 +52,7 @@ impl Orbit {
                 continue;
             }
             let (x, y) = patch.position(index / patch.grid, index % patch.grid);
-            let radius = x.hypot(y);
+            let radius = (x * x + y * y).sqrt();
             let height = height - target;
             let depth = distance - height * sin;
             width = width.max(radius / (depth * depth - (radius * cos).powi(2)).sqrt());

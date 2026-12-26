@@ -1,8 +1,9 @@
 //! Download and local storage of tiles.
 
 use std::fs;
+use std::io::ErrorKind;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -29,8 +30,8 @@ pub struct TileRequest {
 
 /// Local copy of the tiles, which downloads missing ones.
 ///
-/// Every tile is a separate file with the content as it was downloaded. Any number of
-/// processes can use the same directory at the same time.
+/// Every tile is a separate file. Any number of processes can use the same directory at the
+/// same time.
 pub struct TileStore {
     directory: PathBuf,
     /// `None` if only the local copy should be used.
@@ -83,7 +84,7 @@ impl TileStore {
         missing.sort_unstable();
         missing.dedup();
         let requested = missing.len();
-        missing.retain(|request| self.find(request).is_none());
+        missing.retain(|request| !self.path(request).is_some_and(|path| path.is_file()));
         if missing.is_empty() {
             debug!("all {requested} tiles are available locally");
             return;
@@ -93,7 +94,7 @@ impl TileStore {
         info!("downloading {} of {requested} tiles", missing.len());
         let progress = Progress::new("downloading tiles", missing.len());
         let next = AtomicUsize::new(0);
-        let bytes = AtomicU64::new(0);
+        let bytes = AtomicUsize::new(0);
         let failures = AtomicUsize::new(0);
         let failures_in_a_row = AtomicUsize::new(0);
         // if nothing works anymore, there is no point in trying the remaining ones
@@ -140,7 +141,7 @@ impl TileStore {
     /// Heights in metres, row by row from north to south. Pixels without data are NaN.
     /// `None` if there is nothing for this tile at all.
     pub fn heights(&self, tile: Tile, detail: Detail) -> Result<Option<Vec<f32>>> {
-        self.load(Dataset::SwissAlti3d, tile, detail, decode::heights)
+        self.load(Dataset::SwissAlti3d, tile, detail, decode::unpack_heights)
     }
 
     /// Interleaved RGB values, row by row from north to south. `None` if there is
@@ -156,22 +157,27 @@ impl TileStore {
         detail: Detail,
         decode: fn(&[u8], Detail) -> Result<T>,
     ) -> Result<Option<T>> {
-        if !dataset.covers(tile) {
-            return Ok(None);
-        }
         let request = TileRequest {
             dataset,
             tile,
             detail,
         };
-        let Some(path) = self.find(&request) else {
-            if self.downloader.is_none() {
-                debug!("{request:?} is not available offline");
-                return Ok(None);
-            }
-            bail!("{} was not downloaded", dataset.item(tile).unwrap());
+        let Some(path) = self.path(&request) else {
+            return Ok(None);
         };
-        let bytes = fs::read(&path).with_context(|| format!("could not read {path:?}"))?;
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                if self.downloader.is_none() {
+                    debug!("{request:?} is not available offline");
+                    return Ok(None);
+                }
+                bail!("{} was not downloaded", dataset.item(tile).unwrap());
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("could not read {path:?}"));
+            }
+        };
         match decode(&bytes, detail) {
             Ok(data) => Ok(Some(data)),
             Err(error) => {
@@ -182,35 +188,26 @@ impl TileStore {
         }
     }
 
-    /// The local file which contains the requested tile.
-    fn find(&self, request: &TileRequest) -> Option<PathBuf> {
-        let candidates: &[Detail] = match request.detail {
-            // full files contain the overview too
-            Detail::Overview => &[Detail::Overview, Detail::Full],
-            Detail::Full => &[Detail::Full],
+    /// Where a tile is stored, or `None` if there is nothing for it.
+    fn path(&self, request: &TileRequest) -> Option<PathBuf> {
+        let extension = match request.dataset {
+            Dataset::SwissAlti3d => "bin",
+            Dataset::SwissImage => "tif",
         };
-        candidates
-            .iter()
-            .filter_map(|detail| self.path(request.dataset, request.tile, *detail))
-            .find(|path| path.is_file())
-    }
-
-    fn path(&self, dataset: Dataset, tile: Tile, content: Detail) -> Option<PathBuf> {
-        let name = format!("{}_{}m.tif", dataset.item(tile)?, content.pixel_size());
-        Some(self.directory.join(dataset.info().name).join(name))
+        let name = format!(
+            "{}_{}m.{extension}",
+            request.dataset.item(request.tile)?,
+            request.detail.pixel_size()
+        );
+        Some(self.directory.join(request.dataset.info().name).join(name))
     }
 
     /// Downloads a tile and returns the number of bytes.
-    fn download(&self, downloader: &Downloader, request: &TileRequest) -> Result<u64> {
-        let TileRequest {
-            dataset,
-            tile,
-            detail,
-        } = *request;
-        let (bytes, content) = downloader.get(dataset, tile, detail)?;
-        let path = self.path(dataset, tile, content).context("no such tile")?;
-        write_atomically(&path, &bytes)?;
-        Ok(bytes.len() as u64)
+    fn download(&self, downloader: &Downloader, request: &TileRequest) -> Result<usize> {
+        let path = self.path(request).context("no such tile")?;
+        let (content, size) = downloader.get(request)?;
+        write_atomically(&path, &content)?;
+        Ok(size)
     }
 }
 
@@ -238,10 +235,11 @@ impl Downloader {
         }
     }
 
-    /// Returns the (partial) file and tells which part it is.
-    fn get(&self, dataset: Dataset, tile: Tile, detail: Detail) -> Result<(Vec<u8>, Detail)> {
-        let item = dataset.item(tile).context("no such tile")?;
-        let info = dataset.info();
+    /// Returns what has to be stored for a tile, and the number of bytes that were
+    /// necessary to get it.
+    fn get(&self, request: &TileRequest) -> Result<(Vec<u8>, usize)> {
+        let item = request.dataset.item(request.tile).context("no such tile")?;
+        let info = request.dataset.info();
         let url = format!(
             "{}/{}/{item}/{item}{}",
             self.base_url, info.collection, info.file_suffix
@@ -249,7 +247,7 @@ impl Downloader {
         let mut delay = self.retry_delay;
         let mut attempt = 1;
         loop {
-            match self.try_get(&url, dataset, detail) {
+            match self.try_get(&url, request) {
                 Ok(result) => return Ok(result),
                 Err(Failure::Temporary(error)) if attempt < ATTEMPTS => {
                     debug!("attempt {attempt} to download {url} failed: {error:#}");
@@ -264,35 +262,30 @@ impl Downloader {
         }
     }
 
-    fn try_get(
-        &self,
-        url: &str,
-        dataset: Dataset,
-        detail: Detail,
-    ) -> Result<(Vec<u8>, Detail), Failure> {
+    fn try_get(&self, url: &str, request: &TileRequest) -> Result<(Vec<u8>, usize), Failure> {
+        let TileRequest {
+            dataset, detail, ..
+        } = *request;
         if detail == Detail::Overview {
             let limit = dataset.info().overview_bytes;
-            let (is_partial, bytes) = self.request(url, Some(limit))?;
-            if dataset.check(&bytes, Detail::Overview).is_ok() {
-                // servers are allowed to ignore the range and to send everything
-                let content = if is_partial {
-                    Detail::Overview
-                } else {
-                    Detail::Full
-                };
-                return Ok((bytes, content));
+            let file = self.request(url, Some(limit))?;
+            let size = file.len();
+            match dataset.prepare(file, detail) {
+                Ok(content) => return Ok((content, size)),
+                Err(error) => debug!("{size} bytes of {url} are not enough: {error:#}"),
             }
-            debug!("the first {limit} bytes of {url} are not enough, trying the whole file");
         }
-        let (_, bytes) = self.request(url, None)?;
-        dataset
-            .check(&bytes, Detail::Full)
+        let file = self.request(url, None)?;
+        let size = file.len();
+        let content = dataset
+            .prepare(file, detail)
             .map_err(|error| Failure::Temporary(error.context("received an invalid file")))?;
-        Ok((bytes, Detail::Full))
+        Ok((content, size))
     }
 
-    /// Returns whether the response is only a part of the file, and the content.
-    fn request(&self, url: &str, limit: Option<usize>) -> Result<(bool, Vec<u8>), Failure> {
+    /// Returns the file or, if there is a limit, the first part of it. Servers are allowed
+    /// to ignore the limit.
+    fn request(&self, url: &str, limit: Option<usize>) -> Result<Vec<u8>, Failure> {
         let mut request = self.agent.get(url);
         if let Some(limit) = limit {
             request = request.header("Range", format!("bytes=0-{}", limit - 1));
@@ -303,14 +296,12 @@ impl Downloader {
             }
             error => Failure::Temporary(error.into()),
         })?;
-        let is_partial = response.status() == 206;
-        let bytes = response
+        response
             .body_mut()
             .with_config()
             .limit(MAX_FILE_SIZE)
             .read_to_vec()
-            .map_err(|error| Failure::Temporary(error.into()))?;
-        Ok((is_partial, bytes))
+            .map_err(|error| Failure::Temporary(error.into()))
     }
 }
 
@@ -331,17 +322,22 @@ pub mod synthetic {
     ) -> TileStore {
         let store = TileStore::offline(directory);
         for tile in tiles {
-            let save = |dataset, content: Vec<u8>| {
-                let path = store
-                    .path(dataset, tile, Detail::Full)
-                    .expect("no such tile");
-                write_atomically(&path, &content).unwrap();
-            };
-            save(Dataset::SwissAlti3d, file(tile, |e, n| vec![height(e, n)]));
-            save(
-                Dataset::SwissImage,
-                image_file(tile, |e, n| color(e, n).to_vec()),
-            );
+            let heights = file(tile, |e, n| vec![height(e, n)]);
+            let image = image_file(tile, |e, n| color(e, n).to_vec());
+            for detail in [Detail::Full, Detail::Overview] {
+                for (dataset, file) in [
+                    (Dataset::SwissAlti3d, heights.clone()),
+                    (Dataset::SwissImage, image.clone()),
+                ] {
+                    let path = store.path(&TileRequest {
+                        dataset,
+                        tile,
+                        detail,
+                    });
+                    let content = dataset.prepare(file, detail).unwrap();
+                    write_atomically(&path.expect("no such tile"), &content).unwrap();
+                }
+            }
         }
         store
     }
@@ -457,7 +453,7 @@ mod test {
             store.fetch([request(Detail::Overview), request(Detail::Overview)]);
         }
         let heights = store.heights(TILE, Detail::Overview).unwrap().unwrap();
-        assert_eq!(heights[153 * 250 + 249], 480.7025);
+        assert!((heights[153 * 250 + 249] - 480.7025).abs() < 0.051);
 
         let requests = requests.lock().unwrap();
         assert_eq!(requests.len(), 1);
@@ -486,9 +482,6 @@ mod test {
         assert_eq!(requests.lock().unwrap().len(), 4);
         let heights = store.heights(TILE, Detail::Full).unwrap().unwrap();
         assert_eq!(heights, vec![1234.0; 500 * 500]);
-        // the full file contains the overview as well
-        let heights = store.heights(TILE, Detail::Overview).unwrap().unwrap();
-        assert_eq!(heights, vec![1234.0; 250 * 250]);
     }
 
     #[test]
@@ -501,8 +494,19 @@ mod test {
         let store = store(&directory, &address);
         store.fetch([request(Detail::Overview)]);
         assert_eq!(requests.lock().unwrap().len(), 2);
-        assert!(store.heights(TILE, Detail::Overview).unwrap().is_some());
-        assert!(store.heights(TILE, Detail::Full).unwrap().is_some());
+        let heights = store.heights(TILE, Detail::Overview).unwrap().unwrap();
+        assert_eq!(heights, vec![1234.0; 250 * 250]);
+    }
+
+    #[test]
+    fn accepts_the_whole_file_instead_of_a_part() {
+        let directory = tempfile::tempdir().unwrap();
+        let (address, requests) = serve(vec![response("200 OK", &full_file())]);
+        let store = store(&directory, &address);
+        store.fetch([request(Detail::Overview)]);
+        assert_eq!(requests.lock().unwrap().len(), 1);
+        let heights = store.heights(TILE, Detail::Overview).unwrap().unwrap();
+        assert_eq!(heights, vec![1234.0; 250 * 250]);
     }
 
     #[test]
@@ -542,8 +546,9 @@ mod test {
         store.fetch([request(Detail::Overview)]);
         assert!(store.heights(TILE, Detail::Overview).unwrap().is_none());
 
-        let path = store.path(Dataset::SwissAlti3d, TILE, Detail::Overview);
-        write_atomically(&path.unwrap(), PREFIX).unwrap();
+        let path = store.path(&request(Detail::Overview)).unwrap();
+        let content = Dataset::SwissAlti3d.prepare(PREFIX.to_vec(), Detail::Overview);
+        write_atomically(&path, &content.unwrap()).unwrap();
         assert!(store.heights(TILE, Detail::Overview).unwrap().is_some());
         assert!(store.heights(TILE, Detail::Full).unwrap().is_none());
     }
@@ -552,10 +557,8 @@ mod test {
     fn damaged_files_are_removed() {
         let directory = tempfile::tempdir().unwrap();
         let store = TileStore::offline(directory.path());
-        let path = store
-            .path(Dataset::SwissAlti3d, TILE, Detail::Overview)
-            .unwrap();
-        write_atomically(&path, &PREFIX[..10_000]).unwrap();
+        let path = store.path(&request(Detail::Overview)).unwrap();
+        write_atomically(&path, b"incomplete").unwrap();
         assert!(store.heights(TILE, Detail::Overview).is_err());
         assert!(!path.exists());
         assert!(store.heights(TILE, Detail::Overview).unwrap().is_none());

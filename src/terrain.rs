@@ -280,26 +280,30 @@ where
 /// Replaces the pixels outside of the circle, which are never visible, by the average
 /// color, so they do not take up any space in compressed images.
 fn fill_corners(pixels: &mut [[u8; 3]], size: usize) {
+    let center = size as f32 / 2.0;
     // keep some more, because pixels get mixed with their neighbours when scaled down
-    let is_visible = |index: usize| {
-        let distance = |index: usize| index as f32 + 0.5 - size as f32 / 2.0;
-        distance(index / size).hypot(distance(index % size)) < size as f32 / 2.0 + 4.0
+    let radius = center + 4.0;
+    let visible = |row: usize| {
+        let distance = row as f32 + 0.5 - center;
+        let half = (radius * radius - distance * distance).sqrt();
+        (center - half) as usize..((center + half) as usize).min(size)
     };
+
     let mut sum = [0u64; 3];
     let mut count = 0;
-    for (_, pixel) in pixels.iter().enumerate().filter(|(i, _)| is_visible(*i)) {
-        for (sum, value) in sum.iter_mut().zip(pixel) {
-            *sum += u64::from(*value);
+    for (row, line) in pixels.chunks(size).enumerate() {
+        for pixel in &line[visible(row)] {
+            for (sum, value) in sum.iter_mut().zip(pixel) {
+                *sum += u64::from(*value);
+            }
+            count += 1;
         }
-        count += 1;
     }
     let average = sum.map(|sum| (sum / count.max(1)) as u8);
-    for (_, pixel) in pixels
-        .iter_mut()
-        .enumerate()
-        .filter(|(i, _)| !is_visible(*i))
-    {
-        *pixel = average;
+    for (row, line) in pixels.chunks_mut(size).enumerate() {
+        let visible = visible(row);
+        line[..visible.start].fill(average);
+        line[visible.end..].fill(average);
     }
 }
 

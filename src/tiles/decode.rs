@@ -1,4 +1,4 @@
-//! Decoding of the GeoTIFF files.
+//! Decoding of the GeoTIFF files, and the format in which heights are stored.
 
 use std::io::Cursor;
 
@@ -138,15 +138,50 @@ impl<'a> Image<'a> {
 }
 
 /// Conversion according to ITU-R BT.601, as used by JPEG.
-fn ycbcr_to_rgb(color: [u8; 3]) -> [u8; 3] {
-    let [y, cb, cr] = color.map(f32::from);
-    let (cb, cr) = (cb - 128.0, cr - 128.0);
-    // the conversion with `as` saturates
+fn ycbcr_to_rgb([y, cb, cr]: [u8; 3]) -> [u8; 3] {
+    // all factors have 16 fractional bits
+    let y = (i32::from(y) << 16) + (1 << 15);
+    let (cb, cr) = (i32::from(cb) - 128, i32::from(cr) - 128);
     [
-        (y + 1.402 * cr + 0.5) as u8,
-        (y - 0.344_136 * cb - 0.714_136 * cr + 0.5) as u8,
-        (y + 1.772 * cb + 0.5) as u8,
+        y + 91_881 * cr,
+        y - 22_554 * cb - 46_802 * cr,
+        y + 116_130 * cb,
     ]
+    .map(|value| (value >> 16).clamp(0, 255) as u8)
+}
+
+/// Heights are stored as multiples of this, in metres.
+const HEIGHT_STEP: f32 = 0.1;
+
+/// Converts heights to 16 bit numbers, where 0 means that there is no data.
+///
+/// The GeoTIFF files are compressed in a way that does not make them any smaller, but
+/// decoding them took a quarter of the total time. Most tiles are needed for several
+/// peaks. In this format, they only have half the size, and there is nothing to decode.
+pub fn pack_heights(heights: &[f32]) -> Vec<u8> {
+    heights
+        .iter()
+        .flat_map(|height| {
+            // NaN is converted to 0
+            let value = (height / HEIGHT_STEP).round() + 1.0;
+            (value as u16).to_le_bytes()
+        })
+        .collect()
+}
+
+pub fn unpack_heights(bytes: &[u8], detail: Detail) -> Result<Vec<f32>> {
+    let (values, rest) = bytes.as_chunks();
+    ensure!(
+        rest.is_empty() && values.len() == detail.tile_width().pow(2),
+        "wrong size"
+    );
+    Ok(values
+        .iter()
+        .map(|value| match u16::from_le_bytes(*value) {
+            0 => f32::NAN,
+            value => f32::from(value - 1) * HEIGHT_STEP,
+        })
+        .collect())
 }
 
 #[cfg(test)]
@@ -225,5 +260,22 @@ mod test {
         assert_eq!(ycbcr_to_rgb([0, 128, 128]), [0, 0, 0]);
         assert_eq!(ycbcr_to_rgb([255, 128, 128]), [255, 255, 255]);
         assert_eq!(ycbcr_to_rgb([76, 85, 255]), [254, 0, 0]);
+    }
+
+    #[test]
+    fn packs_heights() {
+        let mut heights = vec![1234.56; 250 * 250];
+        heights[0] = f32::NAN;
+        heights[1] = 193.0;
+        heights[2] = 4633.96;
+        let packed = pack_heights(&heights);
+        assert_eq!(packed.len(), 250 * 250 * 2);
+        let unpacked = unpack_heights(&packed, Detail::Overview).unwrap();
+        assert!(unpacked[0].is_nan());
+        for (expected, actual) in heights.iter().zip(&unpacked).skip(1) {
+            assert!((expected - actual).abs() < 0.051, "{expected} != {actual}");
+        }
+        assert!(unpack_heights(&packed, Detail::Full).is_err());
+        assert!(unpack_heights(&packed[1..], Detail::Overview).is_err());
     }
 }

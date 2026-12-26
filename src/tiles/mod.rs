@@ -139,11 +139,15 @@ impl Dataset {
         Some(format!("{}_{year}_{}-{}", info.name, tile.e, tile.n))
     }
 
-    /// Checks that a file contains everything that is needed.
-    fn check(self, bytes: &[u8], detail: Detail) -> anyhow::Result<()> {
+    /// Turns a downloaded file into what is stored locally. Fails if the file does not
+    /// contain everything that is needed.
+    fn prepare(self, file: Vec<u8>, detail: Detail) -> anyhow::Result<Vec<u8>> {
         match self {
-            Dataset::SwissAlti3d => decode::heights(bytes, detail).map(drop),
-            Dataset::SwissImage => decode::image(bytes, detail).map(drop),
+            Dataset::SwissAlti3d => Ok(decode::pack_heights(&decode::heights(&file, detail)?)),
+            Dataset::SwissImage => {
+                decode::image(&file, detail)?;
+                Ok(file)
+            }
         }
     }
 }

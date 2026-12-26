@@ -25,9 +25,9 @@ tiff = "0.11.3"
 ureq = { version = "3.6", default-features = false, features = ["rustls"] }
 webp = { version = "0.3.1", default-features = false }
 weezl = "0.1.12"
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [dev-dependencies]
 # for examples/update_data.rs, and to check the created decks
 csv = "1.3.1"
 rusqlite = { version = "0.32.1", features = ["bundled"] }
-zip = { version = "0.5.12", default-features = false, features = ["deflate"] }

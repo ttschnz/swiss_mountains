@@ -3,9 +3,9 @@
 use anyhow::{anyhow, Context, Result};
 use webp::{Encoder, WebPConfig};
 
-/// Compression effort from 0 to 6. Higher values take much longer, and result in files
-/// that are only a few percent smaller.
-const METHOD: i32 = 4;
+/// Compression effort from 0 to 6. The default of 4 takes twice as long, for files that are
+/// only 3 % smaller.
+const METHOD: i32 = 2;
 
 /// Compresses an RGB image. The quality goes from 0 to 100.
 pub fn encode(pixels: &[u8], width: usize, height: usize, quality: f32) -> Result<Vec<u8>> {
