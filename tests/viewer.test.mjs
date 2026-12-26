@@ -16,7 +16,7 @@ import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 
-const { viewAt } = createRequire(import.meta.url)("../src/viewer/viewer.js");
+const { viewAt, findFlare, cameraAxes } = createRequire(import.meta.url)("../src/viewer/viewer.js");
 const read = (path) => readFileSync(new URL(path, import.meta.url), "utf8");
 const FILES = {
   "viewer.js": read("../src/viewer/viewer.js"),
@@ -493,7 +493,7 @@ test("quickly changing cards does not leave anything behind", options, async () 
   }
   await waitFor(run, "isLive()");
   const { programs, buffers, textures } = await run("state");
-  assert.deepEqual({ programs, buffers, textures }, { programs: 3, buffers: 6, textures: 2 });
+  assert.deepEqual({ programs, buffers, textures }, { programs: 4, buffers: 6, textures: 2 });
 });
 
 test("nothing is drawn while there are other cards", options, async () => {
@@ -727,6 +727,38 @@ test("the picture stays sharp while the mountain stands still", options, async (
   const state = await run("state");
   assert.ok(state.frames > frames);
   assert.equal(state.heading, heading);
+});
+
+test("the lens flare needs a visible sun", () => {
+  const grid = 50;
+  const radius = 5000;
+  /** Terrain of one height, with a ridge from west to east behind the center. */
+  const createGround = (height, ridge) => {
+    const points = new Float32Array(3 * grid * grid);
+    for (let i = 0; i < grid * grid; i++) {
+      points[3 * i + 2] = Math.floor(i / grid) === 15 ? ridge : height;
+    }
+    return { points, grid, radius };
+  };
+  const camera = { distance: 12000, target: 1000, extent: [0.5, 0.4], shift: 0, highest: 6000 };
+  const axes = cameraAxes(0, 10);
+  const strength = (heading, elevation, ground = createGround(1000, 1000)) =>
+    findFlare(ground, camera, axes, cameraAxes(heading, -elevation).forward)?.strength ?? 0;
+
+  assert.equal(strength(0, 5), 1);
+  assert.equal(strength(180, 5), 0); // behind the camera
+  assert.equal(strength(60, 5), 0); // next to the picture
+  const edge = strength(26, 5);
+  assert.ok(edge > 0 && edge < 1, `at the edge: ${edge}`);
+
+  assert.equal(strength(0, 5, createGround(1000, 6000)), 0); // behind the ridge
+  // it disappears gradually
+  const ridges = Array.from({ length: 101 }, (_, i) => strength(0, 5, createGround(1000, 1000 + 50 * i)));
+  assert.ok(ridges.every((value, i) => i === 0 || value <= ridges[i - 1]));
+  assert.ok(ridges.some((value) => value > 0 && value < 1));
+  // beyond the national border, there is no terrain that could hide it
+  assert.equal(strength(0, 5, createGround(0, 0)), 1);
+  assert.equal(strength(0, 5, createGround(NaN, NaN)), 1);
 });
 
 test("the mountain slows down after a swipe", () => {

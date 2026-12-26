@@ -551,6 +551,46 @@
       gl_FragColor = vec4(blurredColor(position), 1.0);
     }`;
 
+  /**
+   * Reflections of the sun in the lens. They are on the line from the sun through the center of
+   * the picture: 1 is at the sun, 0 in the center, and -1 on the opposite side. The size is
+   * relative to half of the width, and the colors are added to the picture.
+   */
+  const FLARE = [
+    { place: 0.5, size: 0.045, color: [0.12, 0.09, 0.04] },
+    { place: 0.2, size: 0.02, color: [0.12, 0.14, 0.1] },
+    { place: -0.3, size: 0.06, color: [0.04, 0.09, 0.06] },
+    { place: -0.55, size: 0.03, color: [0.13, 0.09, 0.05] },
+    { place: -0.85, size: 0.13, color: [0.04, 0.06, 0.1] },
+    { place: -1.25, size: 0.2, color: [0.07, 0.04, 0.08] },
+  ];
+
+  const FLARE_VERTEX_SHADER = `
+    attribute vec2 position; // in the picture, from -1 to 1
+    varying vec2 place;
+    void main() {
+      gl_Position = vec4(position, 0.0, 1.0);
+      place = position;
+    }`;
+
+  const FLARE_FRAGMENT_SHADER = `
+    precision highp float;
+    uniform vec2 sunPlace; // in the picture
+    uniform float aspect, strength;
+    varying vec2 place;
+    /** A disc with a soft edge that is a bit brighter towards the outside. */
+    float disc(float center, float size) {
+      vec2 offset = place - center * sunPlace;
+      float away = length(vec2(offset.x, offset.y / aspect)) / size;
+      return (0.5 + 0.5 * away * away) * (1.0 - smoothstep(0.85, 1.0, away));
+    }
+    void main() {
+      vec3 light = vec3(0.0);
+      ${FLARE.map(({ place, size, color }) =>
+        `light += disc(${place.toFixed(3)}, ${size.toFixed(3)}) * vec3(${color});`).join("\n      ")}
+      gl_FragColor = vec4(strength * light, 1.0);
+    }`;
+
   /** Returns a program and the locations of its uniforms, or null if that is not possible. */
   function createProgram(gl, vertexShader, fragmentShader) {
     const program = gl.createProgram();
@@ -593,7 +633,8 @@
       SURROUNDINGS_VERTEX_SHADER,
       SURROUNDINGS_FRAGMENT_SHADER,
     );
-    if (!terrainProgram || !skyProgram || !surroundingsProgram) return null;
+    const flareProgram = createProgram(gl, FLARE_VERTEX_SHADER, FLARE_FRAGMENT_SHADER);
+    if (!terrainProgram || !skyProgram || !surroundingsProgram || !flareProgram) return null;
     gl.enable(gl.DEPTH_TEST);
     gl.depthFunc(gl.LEQUAL); // the sky is as far away as possible
     gl.enable(gl.CULL_FACE); // what is seen from behind is always hidden
@@ -684,6 +725,28 @@
     /** Older decks do not contain any. */
     let surroundings = null;
     let sun = null;
+    /** The heights, to find out if the sun is hidden. */
+    let ground = null;
+
+    function drawFlare(camera, axes) {
+      const flare = findFlare(ground, camera, axes, sun);
+      if (!flare) return;
+      const { program, uniforms } = flareProgram;
+      gl.useProgram(program);
+      gl.disableVertexAttribArray(0);
+      gl.disableVertexAttribArray(1);
+      gl.uniform2fv(uniforms.sunPlace, flare.place);
+      gl.uniform1f(uniforms.strength, flare.strength);
+      gl.uniform1f(uniforms.aspect, canvas.width / canvas.height);
+      setAttribute(flareProgram, "position", everything, 2);
+      gl.disable(gl.DEPTH_TEST);
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_COLOR); // bright colors do not get much brighter
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      gl.disable(gl.BLEND);
+      gl.enable(gl.DEPTH_TEST);
+    }
+
     return {
       frameTime: hasGpu ? FRAME_TIME : FRAME_TIME_WITHOUT_GPU,
       /** Replaces everything that is visible. */
@@ -698,6 +761,7 @@
         surroundings = mountain.surroundings && uploadSurroundings(mountain.surroundings);
         const [azimuth, elevation] = mountain.sun;
         sun = cameraAxes(azimuth, -elevation / SUN_SCALE).forward;
+        ground = mountain.ground;
       },
       draw(camera, heading) {
         gl.viewport(0, 0, canvas.width, canvas.height);
@@ -745,6 +809,7 @@
         gl.uniform3fv(skyProgram.uniforms.sun, sun);
         setAttribute(skyProgram, "position", everything, 2);
         gl.drawArrays(gl.TRIANGLES, 0, 3);
+        drawFlare(camera, axes);
       },
     };
   }
@@ -964,14 +1029,23 @@
   }
 
   /** Whether a summit is not visible, because there is terrain in front of it. */
-  function isHidden({ points, grid, radius }, camera, { forward }, [x, y, z]) {
+  function isHidden(ground, camera, axes, point) {
+    const { points, grid, radius } = ground;
+    const cell = (2 * radius) / grid;
+    const column = Math.floor((radius + point[0]) / cell);
+    const row = Math.floor((radius - point[1]) / cell);
+    // next to the national border, the terrain can be missing
+    if (!(points[3 * (row * grid + column) + 2] > 0)) return true;
+    return isBehindTerrain(ground, camera, axes, point);
+  }
+
+  /** Whether there is terrain between the camera and a point. */
+  function isBehindTerrain({ points, grid, radius }, camera, { forward }, [x, y, z]) {
     const cell = (2 * radius) / grid;
     let column = (radius + x) / cell;
     let row = (radius - y) / cell;
     let height = z;
     const ground = () => points[3 * (Math.floor(row) * grid + Math.floor(column)) + 2];
-    // next to the national border, the terrain can be missing
-    if (!(ground() > 0)) return true;
 
     // Follow the line of sight towards the camera. Every second cell is enough.
     const east = -camera.distance * forward[0] - x;
@@ -989,6 +1063,40 @@
       if (ground() > height) return true;
     }
     return false; // there is nothing higher
+  }
+
+  /**
+   * Where the sun is in the picture, and how strong its reflections in the lens are, from 0 to 1.
+   * Returns null if there are none, because it is hidden or outside of the picture.
+   */
+  function findFlare(ground, camera, axes, sun) {
+    const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    const depth = dot(sun, axes.forward);
+    if (depth <= 0) return null;
+    const place = [
+      dot(sun, axes.right) / depth / camera.extent[0],
+      (dot(sun, axes.up) / depth - camera.shift) / camera.extent[1],
+    ];
+    const edge = Math.max(Math.abs(place[0]), Math.abs(place[1]));
+    const inside = Math.min(Math.max((1.05 - edge) / 0.25, 0), 1);
+    if (inside === 0) return null;
+
+    // Several points on the sun, so that it disappears gradually behind a mountain.
+    const COUNT = 9;
+    const reach = 0.98 * (1 - 3 / ground.grid) * ground.radius;
+    const start = axes.forward.map((value) => -camera.distance * value);
+    let visible = 0;
+    for (let i = 0; i < COUNT; i++) {
+      const offset = (((i + 0.5) / COUNT - 0.5) * 2 * Math.PI) / 180; // 2 degrees in total
+      const [x, y, z] = [sun[0], sun[1], sun[2] + offset];
+      // where the line of sight leaves the terrain on the other side
+      const [a, b] = [x * x + y * y, start[0] * x + start[1] * y];
+      const root = b * b - a * (start[0] * start[0] + start[1] * start[1] - reach * reach);
+      const t = (Math.sqrt(Math.max(root, 0)) - b) / a;
+      const end = [start[0] + t * x, start[1] + t * y, camera.target + start[2] + t * z];
+      if (root <= 0 || !isBehindTerrain(ground, camera, axes, end)) visible++;
+    }
+    return visible > 0 ? { place, strength: (inside * visible) / COUNT } : null;
   }
 
   /**
@@ -1390,6 +1498,7 @@
       patches,
       // older decks do not contain any peaks, surroundings or the sun
       pins: createPins(scene.peaks || [], { points, grid, radius }, canvas),
+      ground: { points, grid, radius },
       surroundings: surroundings && {
         ...createSurroundings(surroundings),
         radius: surroundings.radius,
@@ -1529,6 +1638,7 @@
       decodeHeights,
       createMesh,
       createSurroundings,
+      findFlare,
       fitCamera,
       findOutline,
       cameraAxes,
