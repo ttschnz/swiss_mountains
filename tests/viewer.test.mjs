@@ -10,11 +10,13 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 
+const { viewAt } = createRequire(import.meta.url)("../src/viewer/viewer.js");
 const read = (path) => readFileSync(new URL(path, import.meta.url), "utf8");
 const FILES = {
   "viewer.js": read("../src/viewer/viewer.js"),
@@ -48,7 +50,7 @@ const PAGE = `<!doctype html>
   const answer = (name) => question(name) + '<hr id="answer">' + name;
 
   // observe what the viewer does
-  const state = { frames: 0, contexts: 0, buffers: 0, textures: 0, heading: null };
+  const state = { frames: 0, contexts: 0, buffers: 0, textures: 0, gestures: 0 };
   const wrap = (prototype, name, before) => {
     const original = prototype[name];
     prototype[name] = function (...values) {
@@ -67,9 +69,21 @@ const PAGE = `<!doctype html>
   wrap(prototype, "deleteBuffer", () => state.buffers--);
   wrap(prototype, "createTexture", () => state.textures++);
   wrap(prototype, "deleteTexture", () => state.textures--);
-  wrap(prototype, "uniform3fv", (_, [x, y, z]) => {
-    // only the axis to the right is always horizontal
-    if (z === 0) state.heading = (Math.atan2(-y, x) * 180) / Math.PI;
+  const { getUniformLocation } = prototype;
+  let forward = null;
+  prototype.getUniformLocation = function (program, name) {
+    const location = getUniformLocation.call(this, program, name);
+    if (name === "forward") forward = location;
+    return location;
+  };
+  wrap(prototype, "uniform3fv", (location, [x, y, z]) => {
+    if (location !== forward) return;
+    state.heading = (Math.atan2(x, y) * 180) / Math.PI;
+    state.elevation = (Math.asin(-z) * 180) / Math.PI;
+  });
+  // This is how AnkiDroid decides if it should look for a gesture (ankidroid-reviewer.js).
+  document.addEventListener("touchend", ({ target, touches }) => {
+    if (touches.length === 0 && !target.closest(".tappable")) state.gestures++;
   });
   const isLive = () => document.querySelector(".mountain").classList.contains("live");
 
@@ -113,10 +127,34 @@ async function open() {
     if (exceptionDetails) throw new Error(exceptionDetails.exception.description);
     return result.value;
   };
+  run.send = (method, params) => send(method, params, sessionId);
   const url = `http://127.0.0.1:${server.address().port}/`;
-  await send("Page.navigate", { url }, sessionId);
+  await run.send("Page.navigate", { url });
   await waitFor(run, "document.readyState === 'complete' && typeof show === 'function'");
   return run;
+}
+
+/** Touches the picture with any number of fingers. Positions are relative to its size. */
+async function touch(run, type, ...fingers) {
+  const { x, y, width, height } = await run(
+    "document.querySelector('canvas').getBoundingClientRect().toJSON()",
+  );
+  const touchPoints = fingers.map(([column, row], id) => {
+    return { id, x: x + column * width, y: y + row * height };
+  });
+  await run.send("Input.dispatchTouchEvent", { type, touchPoints });
+}
+
+/** Moves a finger over the picture. It rests at the end, and everything is drawn after that. */
+async function swipe(run, [startX, startY], [endX, endY]) {
+  await touch(run, "touchStart", [startX, startY]);
+  for (let t = 0.1; t < 1.05; t += 0.1) {
+    const position = [startX + t * (endX - startX), startY + t * (endY - startY)];
+    await touch(run, "touchMove", position);
+  }
+  await sleep(300);
+  await touch(run, "touchEnd");
+  await sleep(200);
 }
 
 async function waitFor(run, condition) {
@@ -297,4 +335,154 @@ test("it recovers from losing the graphics context", options, async () => {
   await waitFor(run, "!isLive()");
   await run("context.restoreContext()");
   await waitFor(run, "isLive()");
+});
+
+test("swiping sideways turns the mountain", options, async () => {
+  const run = await open();
+  await run("show(question('niesen'))");
+  await waitFor(run, "isLive()");
+  const before = await run("state");
+  // Fingers do not move in a straight line, but this should not tilt it.
+  await swipe(run, [0.2, 0.4], [0.7, 0.7]);
+  const after = await run("state");
+  // 90° are half of the width. It already turned a bit in the other direction before.
+  const turned = ((after.heading - before.heading + 540) % 360) - 180;
+  assert.ok(turned > 65 && turned < 91, `turned by ${turned}`);
+  assert.equal(after.elevation, before.elevation);
+
+  // it stands still, so there is nothing to draw
+  await sleep(1500);
+  assert.equal(await run("state.frames"), after.frames);
+
+  // the answer shows the same view, and the next card starts from the beginning
+  await run("show(answer('niesen'))");
+  await waitFor(run, "isLive()");
+  const answer = await run("state");
+  assert.deepEqual([answer.heading, answer.elevation], [after.heading, after.elevation]);
+  await run("show(question('eiger'))");
+  await waitFor(run, "isLive()");
+  const next = await run("state");
+  assert.ok(difference(next.heading, 270) < 10, `started at ${next.heading}`);
+  assert.equal(next.elevation, before.elevation);
+});
+
+test("swiping works with old styles and zoomed cards", options, async () => {
+  const run = await open();
+  // AnkiDroid still uses the old styles after importing a newer deck, until it is restarted.
+  // It also has a setting for the size of cards, which is implemented like this.
+  await run(`
+    document.querySelector("style").textContent = \`
+      html { zoom: 0.5 }
+      .mountain { position: relative }
+      .mountain img { display: block; width: 100% }
+      .mountain canvas { position: absolute; top: 0; left: 0; width: 100%; height: 100% }\`;
+    show(question("niesen"))`);
+  await waitFor(run, "isLive()");
+  const before = await run("state.heading");
+  await swipe(run, [0.25, 0.5], [0.75, 0.5]);
+  const turned = (((await run("state.heading")) - before + 540) % 360) - 180;
+  assert.ok(turned > 65 && turned < 91, `turned by ${turned}`);
+});
+
+test("swiping up or down tilts the mountain, which continues to turn", options, async () => {
+  const run = await open();
+  await run("show(question('niesen'))");
+  await waitFor(run, "isLive()");
+  const elevation = async () => Math.round(await run("state.elevation"));
+  assert.equal(await elevation(), 10);
+  await swipe(run, [0.5, 0.2], [0.6, 0.4]);
+  const tilted = await elevation();
+  assert.ok(tilted > 20 && tilted < 40, `tilted to ${tilted}`);
+  // there are limits
+  await swipe(run, [0.5, 0.1], [0.5, 0.9]);
+  assert.equal(await elevation(), 45);
+  await swipe(run, [0.5, 0.9], [0.5, 0.1]);
+  assert.equal(await elevation(), 0);
+
+  const heading = await run("state.heading");
+  await sleep(2500);
+  const turned = difference(await run("state.heading"), heading);
+  assert.ok(turned > 10 && turned < 60, `turned by ${turned}`);
+});
+
+test("only taps are left to the app", options, async () => {
+  const run = await open();
+  await run("show(question('niesen'))");
+  await waitFor(run, "isLive()");
+  const tap = async () => {
+    await touch(run, "touchStart", [0.5, 0.5]);
+    await touch(run, "touchEnd");
+  };
+  await tap();
+  assert.equal(await run("state.gestures"), 1);
+  await swipe(run, [0.5, 0.5], [0.8, 0.5]);
+  assert.equal(await run("state.gestures"), 1);
+  await swipe(run, [0.5, 0.5], [0.5, 0.8]);
+  assert.equal(await run("state.gestures"), 1);
+  await tap();
+  assert.equal(await run("state.gestures"), 2);
+});
+
+test("taps, zooming and cancelled swipes do not stop the mountain", options, async () => {
+  const run = await open();
+  await run("show(question('niesen'))");
+  await waitFor(run, "isLive()");
+  const before = await run("state");
+  await touch(run, "touchStart", [0.4, 0.5]);
+  await touch(run, "touchEnd");
+  // e.g. for a gesture of the operating system
+  await touch(run, "touchStart", [0.4, 0.5]);
+  await touch(run, "touchMove", [0.42, 0.5]);
+  await touch(run, "touchMove", [0.44, 0.5]);
+  await touch(run, "touchCancel");
+  // The browser zooms if there are two fingers, but needs a moment to notice. With this, it
+  // never does.
+  await run("document.querySelector('canvas').style.touchAction = 'none', 0");
+  await touch(run, "touchStart", [0.4, 0.5]);
+  await touch(run, "touchStart", [0.4, 0.5], [0.6, 0.5]);
+  for (let i = 1; i <= 10; i++) {
+    await touch(run, "touchMove", [0.4 - i / 40, 0.5], [0.6 + i / 40, 0.5]);
+  }
+  await touch(run, "touchEnd");
+  await sleep(2500);
+  const after = await run("state");
+  const turned = difference(after.heading, before.heading);
+  assert.ok(turned > 10 && turned < 60, `turned by ${turned}`);
+  assert.equal(after.elevation, before.elevation);
+});
+
+test("the picture stays sharp while the mountain stands still", options, async () => {
+  const run = await open();
+  const resize = (width, deviceScaleFactor) => {
+    const size = { width, height: 700, deviceScaleFactor, mobile: false };
+    return run.send("Emulation.setDeviceMetricsOverride", size);
+  };
+  await resize(800, 1);
+  await run("show(question('niesen'))");
+  await waitFor(run, "isLive()");
+  await swipe(run, [0.4, 0.5], [0.6, 0.5]);
+  const { heading, frames } = await run("state");
+  await run("const canvas = document.querySelector('canvas')");
+  for (const [width, deviceScaleFactor] of [[400, 1], [600, 2]]) {
+    await resize(width, deviceScaleFactor);
+    const clientWidth = width - 16; // the margin of the page
+    await waitFor(run, `canvas.clientWidth === ${clientWidth}`);
+    await waitFor(run, `canvas.width === ${deviceScaleFactor * clientWidth}`);
+  }
+  const state = await run("state");
+  assert.ok(state.frames > frames);
+  assert.equal(state.heading, heading);
+});
+
+test("the mountain slows down after a swipe", () => {
+  const motion = { time: 5000, heading: 100, elevation: 20, speed: -200, isAutomatic: false };
+  const headings = Array.from({ length: 11 }, (_, i) => viewAt(motion, 5000 + 50 * i).heading);
+  const steps = headings.slice(1).map((heading, i) => headings[i] - heading);
+  assert.equal(headings[0], 100);
+  // 200° per second are 10° in 50 ms
+  assert.ok(steps[0] > 9 && steps[0] < 10, `first step: ${steps[0]}`);
+  assert.ok(steps.every((step, i) => i === 0 || step < steps[i - 1] || step === 0));
+  assert.equal(steps.at(-1), 0);
+  assert.equal(viewAt(motion, 5100).isMoving, true);
+  assert.equal(viewAt(motion, 5500).isMoving, false);
 });

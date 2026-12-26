@@ -14,7 +14,9 @@ use crate::viewer;
 /// Identifies the note type. Anki can not merge note types with different fields, so this
 /// has to change if any field is added, removed or renamed. But then all notes that were
 /// imported before stay as they are, and lose the connection to newer versions of the
-/// deck. The templates and styles can be changed at any time.
+/// deck. The templates and styles can be changed at any time. But after importing a newer
+/// deck, AnkiDroid (2.25) uses the new templates together with the old styles until it gets
+/// restarted. So the viewer has to work with both.
 const MODEL_ID: i64 = 1_766_707_200_531;
 
 /// A mountain with everything that is needed to show it.

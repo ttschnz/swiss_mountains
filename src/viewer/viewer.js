@@ -1,5 +1,6 @@
 /*
- * Shows the terrain around a mountain in an Anki card, slowly turning.
+ * Shows the terrain around a mountain in an Anki card. It turns slowly by itself, until
+ * somebody swipes over it.
  *
  * The card contains an element with the class "mountain". In it is a picture, and the
  * name of the file with the terrain (see src/viewer/mod.rs for its content):
@@ -31,6 +32,15 @@
   /** Without a graphics card, a single frame can keep all processors busy for 0.1 s. */
   const FRAME_TIME_WITHOUT_GPU = 1000;
   const MAX_PIXEL_RATIO = 2.5;
+  /**
+   * How far a swipe across the whole picture turns or tilts the mountain. This makes its
+   * lower slopes follow the finger.
+   */
+  const DEGREES_PER_WIDTH = 180;
+  /** In pixels. Shorter movements are only a tap. */
+  const MIN_SWIPE = 8;
+  /** Seconds until the mountain stands still after a swipe. */
+  const GLIDE_TIME = 0.4;
 
   // --- terrain ---------------------------------------------------------------------------
 
@@ -265,11 +275,20 @@
   /** Counterpart of src/camera.rs, which contains more explanations. */
   const CAMERA = { distance: 1.8, elevation: 10, fill: 0.96 };
 
-  /** Chooses the section such that everything is always completely visible. */
-  function fitCamera({ points, bottom: lowest, top: highest }, radius, aspect) {
+  /**
+   * How far the camera can be tilted. Near the horizon, summits stand out against the sky,
+   * like when seen from the ground. Higher up, they are less often hidden behind others:
+   * from 15 % of all directions at 10°, and from almost none at 45°. From there on, mountains
+   * would only look flatter, like on a map. See docs/ROADMAP.md.
+   */
+  const ELEVATION_RANGE = [0, 45];
+
+  /** Chooses the section such that everything is completely visible in all directions. */
+  function fitCamera(mesh, radius, aspect, elevation = CAMERA.elevation) {
+    const { points, bottom: lowest, top: highest } = mesh;
     const distance = CAMERA.distance * radius;
-    const sin = Math.sin((CAMERA.elevation * Math.PI) / 180);
-    const cos = Math.cos((CAMERA.elevation * Math.PI) / 180);
+    const sin = Math.sin((elevation * Math.PI) / 180);
+    const cos = Math.cos((elevation * Math.PI) / 180);
     const target = (lowest + highest) / 2;
 
     let width = 0;
@@ -296,10 +315,38 @@
     return {
       distance,
       target,
-      elevation: CAMERA.elevation,
+      elevation,
       extent: [halfWidth, halfWidth / aspect],
       shift: (top + bottom) / 2,
     };
+  }
+
+  /**
+   * Returns the points of a mesh that matter for fitCamera(), which would be too slow for
+   * tilting with all of them. While turning, points at the same distance from the center
+   * move on the same circle. So only the highest and the lowest one are needed for each
+   * distance, and it does not matter in which direction they are.
+   */
+  function findOutline({ points, bottom, top }, radius) {
+    const DISTANCES = 2000;
+    const outline = new Float32Array(6 * DISTANCES);
+    for (let i = 2; i < outline.length; i += 3) outline[i] = NaN;
+    for (let i = 0; i < points.length; i += 3) {
+      const height = points[i + 2];
+      if (height !== height) continue; // NaN, as there is no data
+      const r = Math.sqrt(points[i] * points[i] + points[i + 1] * points[i + 1]);
+      const index = 6 * Math.floor((r / radius) * DISTANCES);
+      // comparisons with NaN are always false
+      if (!(height <= outline[index + 2])) {
+        outline[index] = r;
+        outline[index + 2] = height;
+      }
+      if (!(height >= outline[index + 5])) {
+        outline[index + 3] = r;
+        outline[index + 5] = height;
+      }
+    }
+    return { points: outline, bottom, top };
   }
 
   /** The axes of a camera looking towards a compass direction (0 is north, 90 is east). */
@@ -458,6 +505,153 @@
     };
   }
 
+  // --- motion ----------------------------------------------------------------------------
+
+  /**
+   * The view at a given time. It either turns at a constant speed, or slows down until it
+   * stops.
+   */
+  function viewAt({ time, heading, elevation, speed, isAutomatic }, now) {
+    const seconds = (now - time) / 1000;
+    const t = Math.min(seconds / GLIDE_TIME, 1);
+    const angle = speed * (isAutomatic ? seconds : GLIDE_TIME * (t - (t * t) / 2));
+    const isMoving = isAutomatic || (speed !== 0 && t < 1);
+    return { heading: heading + angle, elevation, isAutomatic, isMoving };
+  }
+
+  /**
+   * Decides from where to look at the mountain. It turns automatically, until somebody swipes
+   * sideways over the element. Swiping up or down tilts it. Calls `onChange` whenever
+   * something happens.
+   */
+  function createMotion(element, onChange) {
+    const STORAGE_KEY = "swissMountainsMotion";
+    /** What happened last, see viewAt(). */
+    let state = null;
+    /** The finger on the element, or the mouse while its button is pressed. */
+    let swipe = null;
+
+    // Without this, the browser would scroll the page instead. It is not in card.css, because
+    // AnkiDroid still uses the old styles for a while when a newer deck was imported.
+    element.style.touchAction = "pinch-zoom";
+    element.style.webkitUserSelect = "none";
+    element.style.userSelect = "none";
+
+    /** Continues from the current view. It stands still unless there is a new speed. */
+    function change(values) {
+      const time = Date.now();
+      const { heading, elevation } = viewAt(state, time);
+      state = { ...state, time, heading, elevation, speed: 0, isAutomatic: false, ...values };
+      onChange();
+    }
+
+    /** The answer continues with the same view, but the page may be reloaded before. */
+    function store() {
+      try {
+        sessionStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+      } catch (error) {
+        // not available everywhere
+      }
+    }
+
+    function restore() {
+      try {
+        return JSON.parse(sessionStorage.getItem(STORAGE_KEY));
+      } catch (error) {
+        return null;
+      }
+    }
+
+    element.addEventListener("pointerdown", (event) => {
+      release(event); // the browser zooms if there is a second finger
+      if (!event.isPrimary || event.button !== 0) return;
+      element.setPointerCapture(event.pointerId);
+      swipe = {
+        pointerId: event.pointerId,
+        x: event.clientX,
+        y: event.clientY,
+        axis: null,
+        headings: [],
+        wasAutomatic: state.isAutomatic,
+      };
+      // Hold the mountain. But this may only be a tap, which Anki can use to show the answer.
+      // So this is not stored, and Anki gets to see it.
+      change({});
+      element.classList.remove("tappable");
+    });
+
+    element.addEventListener("pointermove", (event) => {
+      if (!swipe || event.pointerId !== swipe.pointerId) return;
+      const x = event.clientX - swipe.x;
+      const y = event.clientY - swipe.y;
+      // not clientWidth, which has another unit than the events if the page is zoomed
+      const degrees = DEGREES_PER_WIDTH / element.getBoundingClientRect().width;
+      if (!swipe.axis) {
+        if (Math.hypot(x, y) < MIN_SWIPE) return;
+        // Only one of them at a time. Thumbs move in an arc, which would always tilt the
+        // mountain while turning it.
+        swipe.axis = Math.abs(x) > Math.abs(y) ? "x" : "y";
+        // so that AnkiDroid does not use it as a gesture, e.g. to answer the card
+        element.classList.add("tappable");
+      } else if (swipe.axis === "x") {
+        change({ heading: state.heading + x * degrees });
+      } else {
+        const [lowest, highest] = ELEVATION_RANGE;
+        const elevation = Math.min(Math.max(state.elevation + y * degrees, lowest), highest);
+        change({ elevation });
+      }
+      swipe.x = event.clientX;
+      swipe.y = event.clientY;
+      swipe.headings.push({ time: event.timeStamp, heading: state.heading });
+      store();
+    });
+
+    for (const type of ["pointerup", "pointercancel"]) {
+      element.addEventListener(type, (event) => {
+        if (swipe && event.pointerId === swipe.pointerId) release(event);
+      });
+    }
+
+    function release({ type, timeStamp }) {
+      if (!swipe) return;
+      const { axis, headings, wasAutomatic } = swipe;
+      swipe = null;
+      if (axis === "x" && type === "pointerup") {
+        // continue with the average speed of the last 0.1 s
+        const start = headings.find(({ time }) => timeStamp - time < 100);
+        if (!start) return;
+        const seconds = Math.max(timeStamp - start.time, 1) / 1000;
+        change({ speed: (state.heading - start.heading) / seconds });
+      } else if (wasAutomatic) {
+        change({ speed: -DEGREES_PER_SECOND, isAutomatic: true });
+      }
+      store();
+    }
+
+    return {
+      getView: () => viewAt(state, Date.now()),
+      /** Starts from the beginning, or continues with the view of the question. */
+      start(name) {
+        swipe = null;
+        const isAnswer = document.getElementById("answer") !== null;
+        const last = isAnswer ? restore() : null;
+        if (last && last.name === name) {
+          state = last;
+          return;
+        }
+        state = {
+          name,
+          time: Date.now(),
+          heading: START_HEADING,
+          elevation: CAMERA.elevation,
+          speed: -DEGREES_PER_SECOND,
+          isAutomatic: true,
+        };
+        store();
+      },
+    };
+  }
+
   // --- viewer ----------------------------------------------------------------------------
 
   function loadImage(url) {
@@ -497,11 +691,15 @@
   async function loadPatches(name) {
     const scene = await loadScene(name);
     return Promise.all(
-      scene.patches.map(async (patch) => ({
-        ...createMesh(patch),
-        radius: patch.radius,
-        image: await loadImage(patch.texture),
-      })),
+      scene.patches.map(async (patch) => {
+        const mesh = createMesh(patch);
+        return {
+          ...mesh,
+          outline: findOutline(mesh, patch.radius),
+          radius: patch.radius,
+          image: await loadImage(patch.texture),
+        };
+      }),
     );
   }
 
@@ -512,13 +710,12 @@
    */
   function createViewer() {
     const canvas = document.createElement("canvas");
+    const motion = createMotion(canvas, start);
     let renderer = createRenderer(canvas);
     /** The current mountain. */
     let name = null;
     let patches = null;
     let camera = null;
-    /** The time at which the heading was START_HEADING. */
-    let startTime = 0;
     let lastFrame = 0;
     let isRunning = false;
 
@@ -533,17 +730,22 @@
       if (renderer && patches) renderer.setPatches(patches);
       start();
     });
+    window.addEventListener("resize", start); // it may stand still
 
-    function resize() {
+    /** Returns false if the canvas is not visible. */
+    function updateCamera(elevation) {
       const ratio = Math.min(window.devicePixelRatio || 1, MAX_PIXEL_RATIO);
       const width = Math.round(canvas.clientWidth * ratio);
       const height = Math.round(canvas.clientHeight * ratio);
       if (!width || !height) return false;
-      if (camera && canvas.width === width && canvas.height === height) return true;
-      canvas.width = width;
-      canvas.height = height;
-      const [patch] = patches;
-      camera = fitCamera(patch, patch.radius, width / height);
+      const isResized = canvas.width !== width || canvas.height !== height;
+      if (camera && camera.elevation === elevation && !isResized) return true;
+      if (isResized) {
+        canvas.width = width;
+        canvas.height = height;
+      }
+      const [{ outline, radius }] = patches;
+      camera = fitCamera(outline, radius, width / height, elevation);
       return true;
     }
 
@@ -553,12 +755,16 @@
         isRunning = false;
         return;
       }
-      requestAnimationFrame(frame);
-      if (now - lastFrame < renderer.frameTime || !resize()) return;
-      lastFrame = now;
-      const seconds = (Date.now() - startTime) / 1000;
-      renderer.draw(camera, START_HEADING - seconds * DEGREES_PER_SECOND);
-      canvas.parentElement.classList.add("live");
+      const { heading, elevation, isAutomatic, isMoving } = motion.getView();
+      // follow the finger as closely as possible
+      const frameTime = isAutomatic ? renderer.frameTime : 0;
+      if (now - lastFrame >= frameTime && updateCamera(elevation)) {
+        lastFrame = now;
+        renderer.draw(camera, heading);
+        canvas.parentElement.classList.add("live");
+        isRunning = isMoving; // otherwise, there is nothing to do until the next swipe
+      }
+      if (isRunning) requestAnimationFrame(frame);
     }
 
     function start() {
@@ -598,34 +804,16 @@
         await loading;
         if (name !== newName || !container.isConnected) return;
         container.appendChild(canvas);
-        startTime = getStartTime(newName);
+        motion.start(newName);
         lastFrame = -Infinity;
         start();
       },
     };
   }
 
-  /**
-   * Continues the rotation of the question when showing the answer. The page may have been
-   * reloaded in between, so this needs to be stored.
-   */
-  function getStartTime(name) {
-    const key = "swissMountains";
-    const isAnswer = document.getElementById("answer") !== null;
-    try {
-      const last = JSON.parse(sessionStorage.getItem(key));
-      if (isAnswer && last && last.name === name) return last.startTime;
-      const startTime = Date.now();
-      sessionStorage.setItem(key, JSON.stringify({ name, startTime }));
-      return startTime;
-    } catch (error) {
-      return Date.now(); // storage is not available everywhere
-    }
-  }
-
   if (typeof module !== "undefined") {
     // for tests
-    module.exports = { decodeHeights, createMesh, fitCamera, cameraAxes };
+    module.exports = { decodeHeights, createMesh, fitCamera, findOutline, cameraAxes, viewAt };
     return;
   }
 

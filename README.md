@@ -14,6 +14,20 @@ The answer also shows where the mountain is on the
 ## Sample deck
 [![Download Anki Deck](https://img.shields.io/badge/Download%20Deck-.apkg-success?style=for-the-badge&logo=anki&logoColor=white)](https://github.com/ttschnz/swiss_mountains/raw/main/docs/assets/Mountains.apkg)
 
+## Cards
+The mountain turns slowly by itself. Swipe over it, or drag it with the mouse, to see it from
+another side:
+
+- **sideways** to turn it
+- **down** to look at it from higher up, e.g. if there is another mountain in front of it
+- **up** to look at it from lower down, where it stands out against the sky
+
+The answer continues with the same view.
+
+Gestures of the app take effect as well. AnkiDroid does not have any unless you enable them,
+but in AnkiMobile, swiping sideways opens the tools or the list of decks. This can be turned
+off [in its settings](https://docs.ankiweb.net/ankimobile/preferences#swipes).
+
 ## Usage
 ```bash
 # all peaks of a canton
@@ -37,7 +51,8 @@ This creates a file like `mountains_Bern.apkg`, which can be imported into Anki.
 `--help` for all options.
 
 Importing a newer version of a deck updates the existing cards and keeps the learning
-progress. *Tools → Check Media* in Anki finds the pictures that are not needed anymore.
+progress. AnkiDroid has to be restarted after that, as it uses the old styles until then.
+*Tools → Check Media* in Anki finds the pictures that are not needed anymore.
 
 Downloaded data is kept in `cache`, and the files for the cards in `renders`. Both can be
 deleted at any time.

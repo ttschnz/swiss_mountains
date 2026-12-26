@@ -19,14 +19,27 @@ Ideas for later. The format of the cards was chosen with them in mind:
 
 ## Ideas
 
-- [ ] **Swipe to rotate.** Turn the mountain by swiping instead of only watching it rotate
+- [x] **Swipe to rotate.** Turn the mountain by swiping instead of only watching it rotate
   at a fixed rate.
 
-  `frame()` in [viewer.js](../src/viewer/viewer.js) calculates the heading from the
-  time. It would have to come from pointer events on the canvas instead. Needs
-  `touch-action: none` to not scroll the page, and the class `tappable`, so that
-  AnkiDroid does not treat it as a gesture to answer the card. `getStartTime()`
-  shows how to keep the heading for the answer.
+  Swiping sideways turns it, and swiping up or down tilts it (`createMotion()` in
+  [viewer.js](../src/viewer/viewer.js)). Tilting is worth it because with a fixed angle of
+  10°, the summit is often hidden behind other mountains, or hard to tell apart from the
+  ones behind it. For the 751 peaks in Bern, this is the share of all directions from which
+  it is visible, and from which there is also nothing but the sky behind it:
+
+  | angle | visible | in front of the sky |
+  |------:|--------:|--------------------:|
+  | 0°    | 45 %    | 32 %                |
+  | 5°    | 70 %    | 40 %                |
+  | 10°   | 85 %    | 29 %                |
+  | 20°   | 96 %    | 4 %                 |
+  | 30°   | 99 %    | 0 %                 |
+  | 45°   | 100 %   | 0 %                 |
+
+  So the limits are 0° and 45°. Further up, there is nothing more to see, and mountains look
+  as flat as on a map. A swipe either turns or tilts, but never both: thumbs move in an arc,
+  which would tilt the mountain by an estimated 30° to 60° each time somebody turns it.
 
 - [ ] **Peak names on the picture.** Draw a line from the summit to its name, similar to
   PeakFinder, but with the name blurred. Either click to reveal it and then grade
@@ -68,3 +81,7 @@ Ideas for later. The format of the cards was chosen with them in mind:
   missing. swissALTIRegio covers the neighbouring countries as well, but there are no
   aerial images of them.
 - The viewer has not been tested on iOS yet, and on Android only with a Pixel 6a.
+- Gestures of the app also take effect when swiping over the mountain. Only the new study
+  screen of AnkiDroid allows a card to prevent this, with the class `tappable`. In the classic
+  one, gestures are disabled by default. AnkiMobile opens the tools or the list of decks when
+  swiping sideways, unless this is turned off in its settings.

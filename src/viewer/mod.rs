@@ -171,8 +171,8 @@ mod test {
     fn viewer_uses_the_same_camera() {
         let patch = patch(60);
         let script = "
-            const mesh = viewer.createMesh(scene.patches[0]);
-            const camera = viewer.fitCamera(mesh, 4000, 1.6);
+            const outline = viewer.findOutline(viewer.createMesh(scene.patches[0]), 4000);
+            const camera = viewer.fitCamera(outline, 4000, 1.6);
             const { right, up, forward } = viewer.cameraAxes(70, camera.elevation);
             // the same calculation as in the shader
             const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
@@ -194,6 +194,42 @@ mod test {
                 (actual / expected - 1.0).abs() < 1e-3,
                 "{actual} != {expected}"
             );
+        }
+    }
+
+    #[test]
+    fn everything_stays_visible_when_tilting() {
+        let script = "
+            const mesh = viewer.createMesh(scene.patches[0]);
+            const outline = viewer.findOutline(mesh, 4000);
+            const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+            // the largest distance from the center of the picture
+            return [0, 10, 25, 45].map((elevation) => {
+                const camera = viewer.fitCamera(outline, 4000, 1.6, elevation);
+                let largest = 0;
+                for (let heading = 0; heading < 360; heading += 5) {
+                    const { right, up, forward } = viewer.cameraAxes(heading, elevation);
+                    for (let i = 0; i < mesh.points.length; i += 3) {
+                        const [x, y, z] = mesh.points.subarray(i, i + 3);
+                        if (Number.isNaN(z)) continue;
+                        // the same calculation as in the shader
+                        const p = [x, y, z - camera.target];
+                        const depth = dot(p, forward) + camera.distance;
+                        largest = Math.max(
+                            largest,
+                            Math.abs(dot(p, right) / depth / camera.extent[0]),
+                            Math.abs((dot(p, up) / depth - camera.shift) / camera.extent[1]),
+                        );
+                    }
+                }
+                return largest;
+            });";
+        let Some(largest) = run(&scene(&patch(60), 50.0).unwrap(), script) else {
+            return;
+        };
+        // it fills the picture, and nothing is cut off
+        for largest in numbers(&largest) {
+            assert!((0.955..0.961).contains(&largest), "{largest}");
         }
     }
 

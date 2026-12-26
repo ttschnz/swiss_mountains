@@ -163,7 +163,7 @@ picture is 1133 pixels wide. This was before there was a wall below the terrain,
 - Most of the power does not depend on the terrain, but on the number of frames: with almost
   no triangles it is still 0.25 W, and each additional frame per second costs about 8 mW. An
   animated WebP needs 0.2 W, even though it only has 10 frames per second.
-- Nothing is drawn while the screen is off.
+- Nothing is drawn while the screen is off, or while the mountain stands still after swiping.
 - What limits the number of triangles is a part of the GPU that does not depend on the number
   of cores. An estimate for a cheap phone with 2 instead of 20 cores is 9 ms per frame, so
   this should be fine as well.
