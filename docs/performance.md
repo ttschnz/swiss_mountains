@@ -1,0 +1,129 @@
+# Performance
+
+What took so long, what was done about it, and why the cards look the way they do now.
+Measured in December 2026 on a laptop with a Ryzen 7 PRO 7840U (8 cores) and an internet
+connection of about 25 Mbit/s, if not mentioned otherwise with the Niesen as example.
+
+## Before and after
+
+|                                      | before  | now           |
+|--------------------------------------|--------:|--------------:|
+| one mountain, data is in the cache   | 38.6 s  | 0.3 s         |
+| one mountain, data has to be downloaded | 325 s | 16 s         |
+| canton of Bern (751 peaks), cached   | ~8 h    | 25 s          |
+| size of the card                     | 46.8 MB | 0.6 MB        |
+| size of the cache for one mountain   | 3.5 GB  | 16 MB         |
+| memory                               | 2.2 GB  | 85 MB         |
+| program                              | 172 MB  | 16 MB         |
+| clean build                          | 190 s   | 70 s          |
+| dependencies                         | 560     | 213           |
+
+The time for Bern before is an estimate based on a single mountain.
+
+## Where the time went
+
+| step                                         | time    | reason |
+|----------------------------------------------|--------:|--------|
+| find the peaks of a canton                   | 40 s    | parsed the borders of all cantons again for each peak |
+| download heights into the database           | 129 s   | one row and one entry in a spatial index for each of 27.5 million pixels |
+| download images into the database            | 156 s   | same |
+| get heights and images from the database     | 8.1 s   | same |
+| triangulation                                | 0.9 s   | not needed, as the data is a regular grid |
+| find the color of each point                 | 1.5 s   | same |
+| draw 360 pictures                            | 22.3 s  | see below |
+| create the gif                               | 4.4 s   | looked for the best 256 colors for each picture |
+| create the deck                              | 0.9 s   | tried to compress the gif |
+
+Drawing was not slow because of the graphics card, which had almost nothing to do. The
+whole terrain was converted and uploaded again for every picture: 1.9 million points with
+their colors, which were converted from sRGB to linear colors each time. After that, the
+picture was copied pixel by pixel with a separate memory allocation for each of them.
+
+### What changed
+
+- **Peaks and regions** are looked up in a table that is created once
+  (`examples/update_data.rs`), instead of searching 150 MB of raw data.
+- **Tiles** are simple files. As the position of each value in a file is known, there is no
+  need for a database. Only the first part of each file is downloaded, which contains the
+  data at a resolution of 4 m.
+- **Terrain** is resampled directly from the grid.
+- **Peaks** are exported in parallel.
+
+Afterwards, the profile of the new version showed that unpacking the heights was the largest
+part, which is why they are stored in a format that does not need this. Now the time is
+spread evenly: 30 % for compressing images, 20 % for drawing the picture, 15 % for unpacking
+the aerial images, and the rest for everything else.
+
+To repeat this:
+```bash
+CARGO_PROFILE_RELEASE_DEBUG=line-tables-only cargo build --release
+perf record -e cycles:u ./target/release/swiss_mountains_rs --region Uri --offline
+perf report --sort symbol
+```
+`--log_level debug` prints the times for each peak.
+
+## Format of the cards
+
+The same 120 pictures with 1000x625 pixels in different formats. *Visible* is the time until
+something is displayed, and in parentheses the same with a processor that is 6 times slower
+to simulate a phone. Measured in Chromium 159.
+
+| format                   | size    | create  | visible             | memory  |
+|--------------------------|--------:|--------:|--------------------:|--------:|
+| gif                      | 25.7 MB | 1.3 s   | 61 ms (214 ms)      | 47 MB   |
+| apng                     | 53.0 MB | 6.0 s   |                     |         |
+| webp, lossless           | 37.1 MB | 13.2 s  |                     |         |
+| webp, quality 65         | 4.0 MB  | 0.4 s   | 46 ms (82 ms)       | 22 MB   |
+| mp4 (h264)               | 2.8 MB  | 0.6 s   |                     |         |
+| webm (vp9)               | 1.6 MB  | 2.1 s   | 120 ms (147 ms)     | 8 MB    |
+| avif (av1)               | 1.5 MB  | 1.5 s   | 40 ms (47 ms)       | 34 MB   |
+| svg, 36 pictures         | 7.9 MB  | 0.1 s   | 977 ms (5.9 s)      | 492 MB  |
+| svg, 120 pictures        | 26.5 MB | 0.1 s   | 3.6 s (19.9 s)      | 1696 MB |
+| **terrain with viewer**  | 0.7 MB  | 0.2 s   | 105 ms (439 ms)     | 34 MB   |
+
+**Terrain with a viewer** is the best option by far, and what is used by default. It is the
+smallest one, even though it is not limited to a fixed number of pictures. It is also the
+only one that can be extended with the ideas in the [roadmap](ROADMAP.md).
+
+- Anki allows scripts [on all platforms](https://docs.ankiweb.net/templates/styling.html#javascript),
+  so there is no need for an add-on. But reading other files from a script does not work
+  everywhere. That is why the terrain is a script too, and gets loaded like one.
+- Anki only knows about files if they are used by certain html elements. The terrain is
+  mentioned in a `<source>`, which is one of them, but does not have an effect on its own.
+- The heights need about 90 KB, the aerial image 350 KB. The rest is because files in
+  scripts have to be stored as text.
+- Without a graphics card, a single picture takes 0.1 s on all cores. In this case, there is
+  only one per second.
+
+**WebP** is the fallback (`--format webp`), as it is
+[supported on all platforms](https://github.com/kitschpatrol/yanki/blob/main/docs/file-formats.md).
+
+**SVG** does not work out. Every picture has to contain all visible triangles, because their
+order changes while turning. This would be the case with 5000 triangles, while the terrain
+has 390000. Browsers need a lot of memory for each of them.
+
+**Lossless** formats are larger than gif, which already discards most colors.
+
+**Videos** are small, but there is none that works everywhere: Anki on the desktop often
+[can not play mp4](https://forums.ankiweb.net/t/video-tag-not-working-with-mp4/39927), and
+AnkiMobile [does not support webm](https://github.com/kitschpatrol/yanki/blob/main/docs/file-formats.md).
+AVIF would be an alternative to WebP, but it is not supported by older devices, and needs a
+large library to create it.
+
+## Drawing without a graphics card
+
+The library that was used (three-d) can only draw without a window through a version of
+glutin from 2022, and removed this feature entirely in its current version. wgpu would be the
+obvious replacement. The time per picture with 1000x625 pixels and 390000 triangles (ten
+times as many for three-d):
+
+|                                          | time   |
+|------------------------------------------|-------:|
+| three-d, as it was used                  | 62 ms  |
+| wgpu, integrated graphics card           | 5 ms   |
+| wgpu, without graphics card (in Docker)  | 111 ms |
+| own renderer, all cores                  | 8 ms   |
+
+Drawing a grid does not need much, so this is done in 200 lines of code
+([src/render.rs](../src/render.rs)). As it is only necessary for the fallback, this is fast
+enough. In exchange, there is no need for a graphics card, drivers and a display server.

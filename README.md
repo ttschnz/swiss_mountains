@@ -1,35 +1,102 @@
 # SwissMountains
 
-A rust project that accesses [swissALTI3D](https://opendata.swiss/de/dataset/swissalti3d), [SWISSIMAGE](https://opendata.swiss/de/dataset/swissimage-10-cm-digitale-orthophotomosaik-der-schweiz) and [swissNAMES3D](https://opendata.swiss/en/dataset/swissnames3d-geografische-namen-der-landesvermessung) from swisstopo to export 3D-terrain images and compiles them to a anki deck to learn.
+Creates [Anki](https://apps.ankiweb.net) decks to learn the names of Swiss mountains. The
+cards show the actual terrain in 3D, made from the height model
+[swissALTI3D](https://opendata.swiss/de/dataset/swissalti3d) and the aerial images
+[SWISSIMAGE](https://opendata.swiss/de/dataset/swissimage-10-cm-digitale-orthophotomosaik-der-schweiz)
+of swisstopo. The names come from
+[swissNAMES3D](https://opendata.swiss/en/dataset/swissnames3d-geografische-namen-der-landesvermessung).
 
-![Example output: Animation of the mountain Niesen](docs/assets/Niesen.gif?v=1)
+![Example: the mountain Niesen, turning](docs/assets/Niesen.webp)
 
-## Sample Anki-Package
+## Sample deck
 [![Download Anki Deck](https://img.shields.io/badge/Download%20Deck-.apkg-success?style=for-the-badge&logo=anki&logoColor=white)](https://github.com/ttschnz/swiss_mountains/raw/main/docs/assets/Mountains.apkg)
+
+## Usage
+```bash
+# all peaks of a canton
+swiss_mountains_rs --region Bern
+
+# all peaks of a municipality
+swiss_mountains_rs --region Grindelwald --region-type hoheitsgebiet
+
+# leave out minor peaks
+swiss_mountains_rs --region Bern --kind alpiner-gipfel --kind hauptgipfel
+
+# only show what would be selected
+swiss_mountains_rs --region Bern --name horn --list
+
+# certain peaks, by name or by coordinates
+swiss_mountains_rs --name Matterhorn --name "Dent Blanche"
+swiss_mountains_rs --peak_x 2617049 --peak_y 1091673
+```
+
+This creates a file like `mountains_Bern.apkg`, which can be imported into Anki. See
+`--help` for all options.
+
+Importing a newer version of a deck updates the existing cards and keeps the learning
+progress. *Tools → Check Media* in Anki finds the pictures that are not needed anymore.
+
+Downloaded data is kept in `cache`, and the files for the cards in `renders`. Both can be
+deleted at any time.
+
+### Formats
+
+| `--format` | per mountain | |
+|---|---|---|
+| `viewer` (default) | 0.7 MB | The card contains the terrain, which is drawn while looking at it. Where that is not possible, there is a picture. |
+| `webp` | 4 MB | An animated image. Works without scripts and WebGL. |
+
+`viewer` was tested with Anki 26.09 on Linux. AnkiDroid was only simulated in Chromium so
+far, and AnkiMobile has not been tested. Both allow scripts, so it should work there too. If
+not, the picture is shown instead.
+[docs/performance.md](docs/performance.md) compares more formats.
+
+## Building
+All that is needed is [Rust](https://rustup.rs) and a C compiler.
+```bash
+cargo build --release
+```
+With nix, `nix-shell` provides everything.
+
+With Docker, set the directory for all files and what to create in `docker-compose.yaml`:
+```bash
+docker compose run --rm --build swiss_mountains --region Bern
+```
+
+## Development
+The documentation at the top of [src/lib.rs](src/lib.rs) explains how everything fits
+together.
+```bash
+cargo test                          # some tests need node.js, and are skipped without it
+node --test tests/viewer.test.mjs   # tests the cards in a browser, needs Chromium
+```
+
+Files in `renders` are used again as long as the options and the version in `Cargo.toml` are
+the same. Delete them after changing how they are created.
+
+The peaks, their regions and the available tiles are condensed to small tables in `data/`.
+To update them, replace the files in `data/raw` with newer versions as described in
+[examples/update_data.rs](examples/update_data.rs). They are not downloaded when cloning
+the repository. To get them, run
+```bash
+git lfs pull --include "data/raw/*" --exclude ""
+```
 
 ## Timeline
 - [x] Optimize for speed
   - [x] speed up python
   - [x] Oxidize (rewrite in rust)
+  - [x] Find out what takes so long ([docs/performance.md](docs/performance.md))
 - [x] Export to anki-flashcards
 - [x] Dockerize
 - [ ] web-api
 - [x] fix table locks
-- [ ] Documentation, inline comments
+- [x] Documentation, inline comments
+- [ ] Ideas for the cards: [docs/ROADMAP.md](docs/ROADMAP.md)
 
-## Building Instructions
-### Requirements
-on Nixos, make sure to set `hardware.graphics.enable = true;` in your `/etc/nixos/configuration.nix`. Then you can just type
-```bash
-nix-shell .
-```
-to install dependencies. For other systems, make sure you have **rust** installed. Other dependencies, suwch as `libspatialite` might be required (not tested).
-### Building
-First we need to build the executable. We do this with
-```
-cargo build
-```
-Once the build is complete, you can run the python script by running
-```
-cargo run
-```
+## Data
+© [swisstopo](https://www.swisstopo.admin.ch). The decks contain data of swissALTI3D,
+SWISSIMAGE, swissNAMES3D and swissBOUNDARIES3D, which can be
+[used freely](https://www.swisstopo.admin.ch/en/terms-of-use-free-geodata-and-geoservices)
+as long as the source is mentioned.
